@@ -58,50 +58,16 @@ final class Bc7LdrBlockPacker {
     private Bc7LdrBlockPacker() {
     }
 
-    static void writeBlock(byte[] output, int offset, Block source) {
-        Block block = source.copy();
+    static void writeBlock(byte[] output, int offset, Block block) {
         int mode = block.mode;
         int totalSubsets = NUM_SUBSETS[mode];
-        int[] partition = block.partitionMap == null ? new int[16] : block.partitionMap;
         int[] anchors = anchors(mode, block.partition);
-
-        for (int subset = 0; subset < totalSubsets; subset++) {
-            int anchor = anchors[subset];
-            int colorIndexBits = colorIndexBits(block);
-            int colorSelectorCount = 1 << colorIndexBits;
-            if ((block.selectors[anchor] & (colorSelectorCount >>> 1)) != 0) {
-                for (int i = 0; i < 16; i++) {
-                    if (partition[i] == subset) {
-                        block.selectors[i] = colorSelectorCount - 1 - block.selectors[i];
-                    }
-                }
-                if (hasSeparateAlphaSelectors(mode)) {
-                    swapRgbEndpoints(block, subset);
-                } else {
-                    swapEndpoints(block, subset);
-                }
-                if (!HAS_SHARED_P_BITS[mode]) {
-                    int tmp = block.pbits[subset][0];
-                    block.pbits[subset][0] = block.pbits[subset][1];
-                    block.pbits[subset][1] = tmp;
-                }
-            }
-
-            if (hasSeparateAlphaSelectors(mode)) {
-                int alphaIndexBits = alphaIndexBits(block);
-                int alphaSelectorCount = 1 << alphaIndexBits;
-                if ((block.alphaSelectors[anchor] & (alphaSelectorCount >>> 1)) != 0) {
-                    for (int i = 0; i < 16; i++) {
-                        if (partition[i] == subset) {
-                            block.alphaSelectors[i] = alphaSelectorCount - 1 - block.alphaSelectors[i];
-                        }
-                    }
-                    int tmp = block.low[subset][3];
-                    block.low[subset][3] = block.high[subset][3];
-                    block.high[subset][3] = tmp;
-                }
-            }
-        }
+        boolean separateAlpha = hasSeparateAlphaSelectors(mode);
+        // The fix-up texels encode one fewer selector bit. Reverse the endpoints
+        // and selectors when needed, leaving the caller's block intact.
+        int reversedColors = reversedSubsets(block.selectors, colorIndexBits(block), anchors, totalSubsets);
+        int reversedAlpha = separateAlpha
+                ? reversedSubsets(block.alphaSelectors, alphaIndexBits(block), anchors, totalSubsets) : 0;
 
         for (int i = 0; i < 16; i++) {
             output[offset + i] = 0;
@@ -121,24 +87,32 @@ final class Bc7LdrBlockPacker {
         int totalComps = mode >= 4 ? 4 : 3;
         for (int comp = 0; comp < totalComps; comp++) {
             int bits = comp == 3 ? ALPHA_PRECISION[mode] : COLOR_PRECISION[mode];
+            int reversedEndpoints = separateAlpha && comp == 3 ? reversedAlpha : reversedColors;
             for (int subset = 0; subset < totalSubsets; subset++) {
-                setBits(output, offset, block.low[subset][comp], bits, bitOffset);
-                setBits(output, offset, block.high[subset][comp], bits, bitOffset);
+                boolean reverse = (reversedEndpoints & (1 << subset)) != 0;
+                int low = block.low[subset][comp];
+                int high = block.high[subset][comp];
+                setBits(output, offset, reverse ? high : low, bits, bitOffset);
+                setBits(output, offset, reverse ? low : high, bits, bitOffset);
             }
         }
 
         if (HAS_P_BITS[mode]) {
             for (int subset = 0; subset < totalSubsets; subset++) {
-                setBits(output, offset, block.pbits[subset][0], 1, bitOffset);
+                boolean reverse = !HAS_SHARED_P_BITS[mode] && (reversedColors & (1 << subset)) != 0;
+                setBits(output, offset, block.pbits[subset][reverse ? 1 : 0], 1, bitOffset);
                 if (!HAS_SHARED_P_BITS[mode]) {
-                    setBits(output, offset, block.pbits[subset][1], 1, bitOffset);
+                    setBits(output, offset, block.pbits[subset][reverse ? 0 : 1], 1, bitOffset);
                 }
             }
         }
 
-        writeSelectors(output, offset, block, anchors, block.indexSelector != 0, bitOffset);
-        if (hasSeparateAlphaSelectors(mode)) {
-            writeSelectors(output, offset, block, anchors, block.indexSelector == 0, bitOffset);
+        boolean firstAlpha = block.indexSelector != 0;
+        writeSelectors(output, offset, block, anchors, firstAlpha,
+                firstAlpha ? reversedAlpha : reversedColors, bitOffset);
+        if (separateAlpha) {
+            writeSelectors(output, offset, block, anchors, !firstAlpha,
+                    firstAlpha ? reversedColors : reversedAlpha, bitOffset);
         }
         if (bitOffset[0] != 128) {
             throw new BasisDecodeException("BC7 block writer emitted an invalid bit count for mode "
@@ -349,22 +323,41 @@ final class Bc7LdrBlockPacker {
         }
     }
 
+    private static int reversedSubsets(int[] selectors, int indexBits, int[] anchors, int subsetCount) {
+        int highestBit = 1 << (indexBits - 1);
+        int reversed = 0;
+        for (int subset = 0; subset < subsetCount; subset++) {
+            if ((selectors[anchors[subset]] & highestBit) != 0) {
+                reversed |= 1 << subset;
+            }
+        }
+        return reversed;
+    }
+
     private static void writeSelectors(
             byte[] output,
             int offset,
             Block block,
             int[] anchors,
             boolean alpha,
+            int reversedSubsets,
             int[] bitOffset) {
-        int mode = block.mode;
         int indexBits = alpha ? alphaIndexBits(block) : colorIndexBits(block);
         int[] selectors = alpha ? block.alphaSelectors : block.selectors;
+        int maxSelector = (1 << indexBits) - 1;
         for (int i = 0; i < 16; i++) {
             int bits = indexBits;
             if (i == anchors[0] || i == anchors[1] || i == anchors[2]) {
                 bits--;
             }
-            setBits(output, offset, selectors[i], bits, bitOffset);
+            int selector = selectors[i];
+            if (reversedSubsets != 0) {
+                int subset = block.partitionMap == null ? 0 : block.partitionMap[i];
+                if ((reversedSubsets & (1 << subset)) != 0) {
+                    selector = maxSelector - selector;
+                }
+            }
+            setBits(output, offset, selector, bits, bitOffset);
         }
     }
 
@@ -450,32 +443,16 @@ final class Bc7LdrBlockPacker {
                 : ALPHA_INDEX_BITS[block.mode];
     }
 
-    private static void swapRgbEndpoints(Block block, int subset) {
-        for (int comp = 0; comp < 3; comp++) {
-            int tmp = block.low[subset][comp];
-            block.low[subset][comp] = block.high[subset][comp];
-            block.high[subset][comp] = tmp;
-        }
-    }
-
-    private static void swapEndpoints(Block block, int subset) {
-        for (int comp = 0; comp < 4; comp++) {
-            int tmp = block.low[subset][comp];
-            block.low[subset][comp] = block.high[subset][comp];
-            block.high[subset][comp] = tmp;
-        }
-    }
-
     private static void setBits(byte[] output, int offset, int value, int count, int[] bitOffset) {
-        int remaining = count;
-        int current = count == 32 ? value : value & ((1 << count) - 1);
-        while (remaining > 0) {
-            int bits = Math.min(8 - (bitOffset[0] & 7), remaining);
-            output[offset + (bitOffset[0] >>> 3)] |= (byte) (current << (bitOffset[0] & 7));
-            current >>>= bits;
-            remaining -= bits;
-            bitOffset[0] += bits;
+        // Every field in the BC7 writer occupies at most eight bits.
+        int shift = bitOffset[0] & 7;
+        int byteIndex = offset + (bitOffset[0] >>> 3);
+        int payload = (value & ((1 << count) - 1)) << shift;
+        output[byteIndex] |= (byte) payload;
+        if (shift + count > 8) {
+            output[byteIndex + 1] |= (byte) (payload >>> 8);
         }
+        bitOffset[0] += count;
     }
 
     static final class Block {
@@ -492,22 +469,6 @@ final class Bc7LdrBlockPacker {
 
         Block(int mode) {
             this.mode = mode;
-        }
-
-        Block copy() {
-            Block copy = new Block(mode);
-            copy.rotation = rotation;
-            copy.indexSelector = indexSelector;
-            copy.partition = partition;
-            copy.partitionMap = partitionMap == null ? null : partitionMap.clone();
-            for (int i = 0; i < low.length; i++) {
-                System.arraycopy(low[i], 0, copy.low[i], 0, low[i].length);
-                System.arraycopy(high[i], 0, copy.high[i], 0, high[i].length);
-                System.arraycopy(pbits[i], 0, copy.pbits[i], 0, pbits[i].length);
-            }
-            System.arraycopy(selectors, 0, copy.selectors, 0, selectors.length);
-            System.arraycopy(alphaSelectors, 0, copy.alphaSelectors, 0, alphaSelectors.length);
-            return copy;
         }
     }
 }
