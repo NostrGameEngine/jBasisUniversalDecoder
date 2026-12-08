@@ -19,6 +19,8 @@ jobs:
       JRELEASER_MAVENCENTRAL_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
       JRELEASER_GPG_SECRET_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
       JRELEASER_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      # Optional version:deployment-id pair for resuming an existing upload.
+      CENTRAL_RECOVERY_DEPLOYMENT: ${{ vars.CENTRAL_RECOVERY_DEPLOYMENT }}
 
     steps:
       - name: Checkout release tag
@@ -37,7 +39,8 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Verify tag and publish
+      - name: Verify release and stage deployment
+        id: deployment
         shell: bash
         run: |
           set -euo pipefail
@@ -50,5 +53,28 @@ jobs:
             echo "A GitHub release cannot publish a -SNAPSHOT version." >&2
             exit 1
           fi
-          ./gradlew --no-daemon clean check parityTest jreleaserDeploy \
-            -PprojectVersion="$release_version" --console=plain
+          tasks=(clean check parityTest)
+          deployment_id=
+          if [[ "$CENTRAL_RECOVERY_DEPLOYMENT" == "$release_version:"* ]]; then
+            deployment_id="${CENTRAL_RECOVERY_DEPLOYMENT#*:}"
+          else
+            tasks+=(jreleaserDeploy)
+          fi
+          export JRELEASER_MAVENCENTRAL_STAGE=UPLOAD
+          ./gradlew --no-daemon "${tasks[@]}" \
+            -PprojectVersion="$release_version" --console=plain --stacktrace
+          if [[ -z "$deployment_id" ]]; then
+            deployment_id="$(sed -n 's/^deployMavenCentralSonatypeDeploymentId=//p' build/jreleaser/output.properties)"
+          fi
+          if [[ ! "$deployment_id" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+            echo 'Missing or invalid Maven Central deployment ID.' >&2
+            exit 1
+          fi
+          printf 'id=%s\nversion=%s\n' "$deployment_id" "$release_version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish deployment and confirm status
+        shell: bash
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
+          RELEASE_VERSION: ${{ steps.deployment.outputs.version }}
+        run: bash scripts/publish-central-deployment.sh "$DEPLOYMENT_ID" "$RELEASE_VERSION"
