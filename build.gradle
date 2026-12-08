@@ -96,7 +96,7 @@ jreleaser {
         name = 'jBasisUniversalDecoder'
         description = 'Standalone Java decoder/transcoder for Basis Universal and KTX2 texture payloads.'
         authors = ['Nostr Game Engine']
-        license = 'Apache-2.0'
+        license = 'MIT AND Apache-2.0'
         links {
             homepage = 'https://github.com/NostrGameEngine/jBasisUniversalDecoder'
         }

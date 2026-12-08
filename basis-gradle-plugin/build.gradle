@@ -46,6 +46,11 @@ publishing {
                 url = 'https://github.com/NostrGameEngine/jBasisUniversalDecoder'
                 licenses {
                     license {
+                        name = 'MIT License'
+                        url = 'https://opensource.org/license/mit/'
+                        distribution = 'repo'
+                    }
+                    license {
                         name = 'Apache License, Version 2.0'
                         url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
                         distribution = 'repo'
@@ -170,5 +175,14 @@ tasks.named('sourcesJar') {
     from(layout.buildDirectory.dir('resources/main')) {
         include 'META-INF/native-basis/*.patch', 'META-INF/native-basis/manifest.json',
                 'META-INF/native-basis/LICENSE*.txt', 'META-INF/native-basis/NOTICE-Basis-Universal.txt'
+    }
+}
+
+// Include the project license and third-party terms in binary and source artifacts.
+['jar', 'sourcesJar'].each { taskName ->
+    tasks.named(taskName) {
+        from(rootProject.files('LICENSE.md', 'LICENSE-BASIS-UNIVERSAL.txt', 'THIRD_PARTY_NOTICES.md')) {
+            into 'META-INF'
+        }
     }
 }
