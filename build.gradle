@@ -3,7 +3,12 @@ plugins {
     id 'org.jreleaser' version '1.25.0'
 }
 
+apply from: 'gradle/nge-release-repositories.gradle'
+
 def publishedVersion = providers.gradleProperty('projectVersion').orElse('1.0.0-SNAPSHOT').get()
+if (ngeReleaseCandidate && publishedVersion =~ /(?i)-(SNAPSHOT|RC)(?:$|[-.])/) {
+    throw new GradleException('Set -PprojectVersion to the final artifact version for an RC build')
+}
 def centralSnapshotsUrl = 'https://central.sonatype.com/repository/maven-snapshots/'
 def releaseStagingDirectory = layout.buildDirectory.dir('staging-deploy')
 def publicationProjects = [':decoder', ':basis-gradle-plugin']
@@ -19,7 +24,7 @@ allprojects {
     version = publishedVersion
 
     repositories {
-        mavenCentral()
+        rootProject.ngeDependencyRepositories(delegate, publishedVersion.endsWith('-SNAPSHOT'))
     }
 }
 
@@ -29,6 +34,9 @@ subprojects {
         def centralPassword = project.providers.environmentVariable('SONATYPE_PASSWORD').getOrElse('')
 
         project.extensions.getByType(org.gradle.api.publish.PublishingExtension).repositories {
+            if (rootProject.ngeReleaseCandidate) {
+                rootProject.ngeStagingPublication(delegate)
+            } else {
             maven {
                 name = 'centralSnapshots'
                 url = project.uri(centralSnapshotsUrl)
@@ -40,6 +48,7 @@ subprojects {
             maven {
                 name = 'staging'
                 url = rootProject.layout.buildDirectory.dir('staging-deploy')
+            }
             }
         }
 
@@ -59,6 +68,12 @@ subprojects {
     }
 }
 
+if (ngeReleaseCandidate) {
+    tasks.register('publishReleaseCandidate') {
+        group = 'publishing'
+        dependsOn publicationProjects.collect { "${it}:publishAllPublicationsToNgeStagingRepository" }
+    }
+} else {
 tasks.register('publishSnapshots') {
     group = 'publishing'
     description = 'Publishes all Maven Central snapshot publications.'
@@ -142,6 +157,11 @@ jreleaser {
 
 tasks.named('jreleaserDeploy') {
     dependsOn(tasks.named('stageReleaseArtifacts'))
+}
+}
+
+if (ngeReleaseCandidate) {
+    tasks.matching { it.name.startsWith('jreleaser') }.configureEach { enabled = false }
 }
 
 apply from: 'gradle/native-basis.gradle'
