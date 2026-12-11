@@ -63,4 +63,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Publish snapshot
-        run: ./gradlew --no-daemon publishSnapshots -PprojectVersion=1.0.0-SNAPSHOT --console=plain
+        env:
+          ORG_GRADLE_PROJECT_ngeRegistryToken: ${{ secrets.NGE_MAVEN_PUBLISH_TOKEN }}
+        run: ./gradlew --no-daemon publishSnapshots -PprojectVersion=1.0.0-SNAPSHOT --console=plain ${{ secrets.NGE_MAVEN_PUBLISH_TOKEN != '' && 'publishAllPublicationsToNgeRegistryRepository' || '' }}

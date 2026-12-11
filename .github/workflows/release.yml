@@ -40,6 +40,8 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Verify release and stage deployment
+        env:
+          ORG_GRADLE_PROJECT_ngeRegistryToken: ${{ secrets.NGE_MAVEN_PUBLISH_TOKEN }}
         id: deployment
         shell: bash
         run: |
@@ -59,6 +61,9 @@ jobs:
             deployment_id="${CENTRAL_RECOVERY_DEPLOYMENT#*:}"
           else
             tasks+=(jreleaserDeploy)
+            if [[ -n "${ORG_GRADLE_PROJECT_ngeRegistryToken}" ]]; then
+              tasks+=(publishAllPublicationsToNgeRegistryRepository)
+            fi
           fi
           export JRELEASER_MAVENCENTRAL_STAGE=UPLOAD
           ./gradlew --no-daemon "${tasks[@]}" \
