@@ -1831,11 +1831,17 @@ final class UastcLdrAstcTranscoder {
         return table[index];
     }
 
+    static int blockByteIndex(int blockOffset, int relativeBit) {
+        // Converting the block offset to bits would wrap at 512 MiB.
+        return blockOffset + (relativeBit >>> 3);
+    }
+
     private static int readBits(byte[] data, int offset, int[] bitOffset, int bits) {
         int value = 0;
         for (int i = 0; i < bits; i++) {
-            int absolute = offset * 8 + bitOffset[0]++;
-            value |= ((Byte.toUnsignedInt(data[absolute >>> 3]) >>> (absolute & 7)) & 1) << i;
+            int bit = bitOffset[0]++;
+            int octet = Byte.toUnsignedInt(data[blockByteIndex(offset, bit)]);
+            value |= ((octet >>> (bit & 7)) & 1) << i;
         }
         return value;
     }
@@ -1843,8 +1849,9 @@ final class UastcLdrAstcTranscoder {
     private static long readBits64(byte[] data, int offset, int bitOffset, int bits) {
         long value = 0L;
         for (int i = 0; i < bits; i++) {
-            int absolute = offset * 8 + bitOffset + i;
-            value |= (long) ((Byte.toUnsignedInt(data[absolute >>> 3]) >>> (absolute & 7)) & 1) << i;
+            int bit = bitOffset + i;
+            int octet = Byte.toUnsignedInt(data[blockByteIndex(offset, bit)]);
+            value |= (long) ((octet >>> (bit & 7)) & 1) << i;
         }
         return value;
     }
