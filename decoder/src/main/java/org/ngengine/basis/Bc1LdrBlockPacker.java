@@ -21,21 +21,29 @@ final class Bc1LdrBlockPacker {
         int blocksY = divideRoundUp(height, 4);
         byte[] output = new byte[Math.multiplyExact(Math.multiplyExact(blocksX, blocksY), 8)];
         byte[] rgbaBlock = new byte[64];
+        Scratch scratch = new Scratch();
         for (int blockY = 0; blockY < blocksY; blockY++) {
             for (int blockX = 0; blockX < blocksX; blockX++) {
                 extractBlock(rgba, width, height, blockX, blockY, rgbaBlock);
-                packRgbaBlock(output, (blockY * blocksX + blockX) * 8, rgbaBlock);
+                packRgbaBlock(output, (blockY * blocksX + blockX) * 8, rgbaBlock, 0, false, scratch);
             }
         }
         return output;
     }
 
+    // Owned by one image conversion. All slots are written before they are read.
+    static final class Scratch {
+        final int[] selectors = new int[16];
+        final float[] low = new float[3];
+        final float[] high = new float[3];
+    }
+
     static void packRgbaBlock(byte[] output, int offset, byte[] rgbaBlock) {
-        packRgbaBlock(output, offset, rgbaBlock, 0, false);
+        packRgbaBlock(output, offset, rgbaBlock, 0, false, null);
     }
 
     static void packRgbaBlockWithSelectors(byte[] output, int offset, byte[] rgbaBlock, int packedSelectors) {
-        packRgbaBlock(output, offset, rgbaBlock, packedSelectors, true);
+        packRgbaBlock(output, offset, rgbaBlock, packedSelectors, true, null);
     }
 
     static void packSolidBlock(byte[] output, int offset, int red, int green, int blue) {
@@ -84,12 +92,13 @@ final class Bc1LdrBlockPacker {
         output[offset + 7] = (byte) (packedSelectors >>> 24);
     }
 
-    private static void packRgbaBlock(
+    static void packRgbaBlock(
             byte[] output,
             int offset,
             byte[] rgbaBlock,
             int packedSelectors,
-            boolean useSelectors) {
+            boolean useSelectors,
+            Scratch scratch) {
         if (rgbaBlock.length != 64) {
             throw new BasisDecodeException("RGBA block data size mismatch");
         }
@@ -103,7 +112,7 @@ final class Bc1LdrBlockPacker {
         int hr = 0;
         int hg = 0;
         int hb = 0;
-        int[] selectors = new int[16];
+        int[] selectors = scratch == null ? new int[16] : scratch.selectors;
 
         if (useSelectors) {
             for (int i = 0; i < selectors.length; i++) {
@@ -153,31 +162,34 @@ final class Bc1LdrBlockPacker {
             avgG = (totalG + 8) >> 4;
             avgB = (totalB + 8) >> 4;
 
-            int[] icov = new int[6];
+            int sumRR = 0, sumRG = 0, sumRB = 0;
+            int sumGG = 0, sumGB = 0, sumBB = 0;
             for (int i = 0; i < 16; i++) {
                 int r = channel(rgbaBlock, i, 0) - avgR;
                 int g = channel(rgbaBlock, i, 1) - avgG;
                 int b = channel(rgbaBlock, i, 2) - avgB;
-                icov[0] += r * r;
-                icov[1] += r * g;
-                icov[2] += r * b;
-                icov[3] += g * g;
-                icov[4] += g * b;
-                icov[5] += b * b;
+                sumRR += r * r;
+                sumRG += r * g;
+                sumRB += r * b;
+                sumGG += g * g;
+                sumGB += g * b;
+                sumBB += b * b;
             }
 
-            float[] cov = new float[6];
-            for (int i = 0; i < cov.length; i++) {
-                cov[i] = icov[i] * (1.0f / 255.0f);
-            }
+            float covRR = sumRR * (1.0f / 255.0f);
+            float covRG = sumRG * (1.0f / 255.0f);
+            float covRB = sumRB * (1.0f / 255.0f);
+            float covGG = sumGG * (1.0f / 255.0f);
+            float covGB = sumGB * (1.0f / 255.0f);
+            float covBB = sumBB * (1.0f / 255.0f);
 
             float xr = maxR - minR;
             float xg = maxG - minG;
             float xb = maxB - minB;
             for (int i = 0; i < 4; i++) {
-                float r = xr * cov[0] + xg * cov[1] + xb * cov[2];
-                float g = xr * cov[1] + xg * cov[3] + xb * cov[4];
-                float b = xr * cov[2] + xg * cov[4] + xb * cov[5];
+                float r = xr * covRR + xg * covRG + xb * covRB;
+                float g = xr * covRG + xg * covGG + xb * covGB;
+                float b = xr * covRB + xg * covGB + xb * covBB;
                 xr = r;
                 xg = g;
                 xb = b;
@@ -222,8 +234,8 @@ final class Bc1LdrBlockPacker {
             findSelectors(rgbaBlock, lr, lg, lb, hr, hg, hb, selectors);
         }
 
-        float[] low = new float[3];
-        float[] high = new float[3];
+        float[] low = scratch == null ? new float[3] : scratch.low;
+        float[] high = scratch == null ? new float[3] : scratch.high;
         if (!computeLeastSquaresEndpoints(rgbaBlock, selectors, low, high)) {
             if (avgR < 0) {
                 int totalR = 0;
@@ -380,42 +392,33 @@ final class Bc1LdrBlockPacker {
             int hg,
             int hb,
             int[] selectors) {
-        int[] blockR = new int[4];
-        int[] blockG = new int[4];
-        int[] blockB = new int[4];
-        blockR[0] = expand5(lr);
-        blockG[0] = expand6(lg);
-        blockB[0] = expand5(lb);
-        blockR[3] = expand5(hr);
-        blockG[3] = expand6(hg);
-        blockB[3] = expand5(hb);
-        blockR[1] = (blockR[0] * 2 + blockR[3]) / 3;
-        blockG[1] = (blockG[0] * 2 + blockG[3]) / 3;
-        blockB[1] = (blockB[0] * 2 + blockB[3]) / 3;
-        blockR[2] = (blockR[3] * 2 + blockR[0]) / 3;
-        blockG[2] = (blockG[3] * 2 + blockG[0]) / 3;
-        blockB[2] = (blockB[3] * 2 + blockB[0]) / 3;
+        int r0 = expand5(lr);
+        int g0 = expand6(lg);
+        int b0 = expand5(lb);
+        int r3 = expand5(hr);
+        int g3 = expand6(hg);
+        int b3 = expand5(hb);
+        int ar = r3 - r0;
+        int ag = g3 - g0;
+        int ab = b3 - b0;
 
-        int ar = blockR[3] - blockR[0];
-        int ag = blockG[3] - blockG[0];
-        int ab = blockB[3] - blockB[0];
-        int[] dots = new int[4];
-        for (int i = 0; i < 4; i++) {
-            dots[i] = blockR[i] * ar + blockG[i] * ag + blockB[i] * ab;
-        }
-        int t0 = dots[0] + dots[1];
-        int t1 = dots[1] + dots[2];
-        int t2 = dots[2] + dots[3];
+        // Round the interpolated channels before projecting onto the color axis.
+        int dot0 = r0 * ar + g0 * ag + b0 * ab;
+        int dot1 = ((2 * r0 + r3) / 3) * ar + ((2 * g0 + g3) / 3) * ag + ((2 * b0 + b3) / 3) * ab;
+        int dot2 = ((2 * r3 + r0) / 3) * ar + ((2 * g3 + g0) / 3) * ag + ((2 * b3 + b0) / 3) * ab;
+        int dot3 = r3 * ar + g3 * ag + b3 * ab;
+        int t0 = dot0 + dot1;
+        int t1 = dot1 + dot2;
+        int t2 = dot2 + dot3;
         ar *= 2;
         ag *= 2;
         ab *= 2;
-        int[] selectorMap = {3, 2, 1, 0};
         for (int i = 0; i < 16; i++) {
             int d = channel(rgbaBlock, i, 0) * ar
                     + channel(rgbaBlock, i, 1) * ag
                     + channel(rgbaBlock, i, 2) * ab;
             int index = (d <= t0 ? 1 : 0) + (d < t1 ? 1 : 0) + (d < t2 ? 1 : 0);
-            selectors[i] = selectorMap[index];
+            selectors[i] = 3 - index;
         }
     }
 

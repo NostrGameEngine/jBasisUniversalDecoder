@@ -58,10 +58,52 @@ final class Bc7LdrBlockPacker {
     private Bc7LdrBlockPacker() {
     }
 
+    static final class WriteScratch {
+        private final int[] anchors = new int[3];
+        private long lo;
+        private long hi;
+        private int size;
+
+        private void reset() {
+            lo = 0;
+            hi = 0;
+            size = 0;
+        }
+
+        private void field(int value, int bits) {
+            append(value & ((1 << bits) - 1), bits);
+        }
+
+        // All header fields and complete selector planes fit in 63 bits.
+        // At most one field or selector plane crosses the word boundary.
+        private void append(long value, int bits) {
+            if (size >= 64) {
+                hi |= value << (size - 64);
+            } else {
+                lo |= value << size;
+                if (size + bits > 64) {
+                    hi |= value >>> (64 - size);
+                }
+            }
+            size += bits;
+        }
+
+        private void store(byte[] output, int offset) {
+            for (int i = 0; i < 8; i++) {
+                output[offset + i] = (byte) (lo >>> (i * 8));
+                output[offset + 8 + i] = (byte) (hi >>> (i * 8));
+            }
+        }
+    }
+
     static void writeBlock(byte[] output, int offset, Block block) {
+        writeBlock(output, offset, block, new WriteScratch());
+    }
+
+    static void writeBlock(byte[] output, int offset, Block block, WriteScratch scratch) {
         int mode = block.mode;
         int totalSubsets = NUM_SUBSETS[mode];
-        int[] anchors = anchors(mode, block.partition);
+        int[] anchors = anchors(mode, block.partition, scratch.anchors);
         boolean separateAlpha = hasSeparateAlphaSelectors(mode);
         // The fix-up texels encode one fewer selector bit. Reverse the endpoints
         // and selectors when needed, leaving the caller's block intact.
@@ -69,19 +111,16 @@ final class Bc7LdrBlockPacker {
         int reversedAlpha = separateAlpha
                 ? reversedSubsets(block.alphaSelectors, alphaIndexBits(block), anchors, totalSubsets) : 0;
 
-        for (int i = 0; i < 16; i++) {
-            output[offset + i] = 0;
-        }
-        int[] bitOffset = {0};
-        setBits(output, offset, 1 << mode, mode + 1, bitOffset);
+        scratch.reset();
+        scratch.field(1 << mode, mode + 1);
         if (mode == 4 || mode == 5) {
-            setBits(output, offset, block.rotation, 2, bitOffset);
+            scratch.field(block.rotation, 2);
         }
         if (mode == 4) {
-            setBits(output, offset, block.indexSelector, 1, bitOffset);
+            scratch.field(block.indexSelector, 1);
         }
         if (PARTITION_BITS[mode] != 0) {
-            setBits(output, offset, block.partition, PARTITION_BITS[mode], bitOffset);
+            scratch.field(block.partition, PARTITION_BITS[mode]);
         }
 
         int totalComps = mode >= 4 ? 4 : 3;
@@ -92,32 +131,33 @@ final class Bc7LdrBlockPacker {
                 boolean reverse = (reversedEndpoints & (1 << subset)) != 0;
                 int low = block.low[subset][comp];
                 int high = block.high[subset][comp];
-                setBits(output, offset, reverse ? high : low, bits, bitOffset);
-                setBits(output, offset, reverse ? low : high, bits, bitOffset);
+                scratch.field(reverse ? high : low, bits);
+                scratch.field(reverse ? low : high, bits);
             }
         }
 
         if (HAS_P_BITS[mode]) {
             for (int subset = 0; subset < totalSubsets; subset++) {
                 boolean reverse = !HAS_SHARED_P_BITS[mode] && (reversedColors & (1 << subset)) != 0;
-                setBits(output, offset, block.pbits[subset][reverse ? 1 : 0], 1, bitOffset);
+                scratch.field(block.pbits[subset][reverse ? 1 : 0], 1);
                 if (!HAS_SHARED_P_BITS[mode]) {
-                    setBits(output, offset, block.pbits[subset][reverse ? 0 : 1], 1, bitOffset);
+                    scratch.field(block.pbits[subset][reverse ? 0 : 1], 1);
                 }
             }
         }
 
         boolean firstAlpha = block.indexSelector != 0;
-        writeSelectors(output, offset, block, anchors, firstAlpha,
-                firstAlpha ? reversedAlpha : reversedColors, bitOffset);
+        writeSelectors(scratch, block, anchors, firstAlpha,
+                firstAlpha ? reversedAlpha : reversedColors);
         if (separateAlpha) {
-            writeSelectors(output, offset, block, anchors, !firstAlpha,
-                    firstAlpha ? reversedColors : reversedAlpha, bitOffset);
+            writeSelectors(scratch, block, anchors, !firstAlpha,
+                    firstAlpha ? reversedColors : reversedAlpha);
         }
-        if (bitOffset[0] != 128) {
+        if (scratch.size != 128) {
             throw new BasisDecodeException("BC7 block writer emitted an invalid bit count for mode "
-                    + mode + ": " + bitOffset[0]);
+                    + mode + ": " + scratch.size);
         }
+        scratch.store(output, offset);
     }
 
     static int[] mode6OptimalEndpoint(int value, int pbit) {
@@ -335,16 +375,16 @@ final class Bc7LdrBlockPacker {
     }
 
     private static void writeSelectors(
-            byte[] output,
-            int offset,
+            WriteScratch scratch,
             Block block,
             int[] anchors,
             boolean alpha,
-            int reversedSubsets,
-            int[] bitOffset) {
+            int reversedSubsets) {
         int indexBits = alpha ? alphaIndexBits(block) : colorIndexBits(block);
         int[] selectors = alpha ? block.alphaSelectors : block.selectors;
         int maxSelector = (1 << indexBits) - 1;
+        long plane = 0;
+        int length = 0;
         for (int i = 0; i < 16; i++) {
             int bits = indexBits;
             if (i == anchors[0] || i == anchors[1] || i == anchors[2]) {
@@ -357,8 +397,10 @@ final class Bc7LdrBlockPacker {
                     selector = maxSelector - selector;
                 }
             }
-            setBits(output, offset, selector, bits, bitOffset);
+            plane |= (long) (selector & ((1 << bits) - 1)) << length;
+            length += bits;
         }
+        scratch.append(plane, length);
     }
 
     private static void readSelectors(
@@ -416,7 +458,13 @@ final class Bc7LdrBlockPacker {
     }
 
     private static int[] anchors(int mode, int partition) {
-        int[] anchors = {0, -1, -1};
+        return anchors(mode, partition, new int[3]);
+    }
+
+    private static int[] anchors(int mode, int partition, int[] anchors) {
+        anchors[0] = 0;
+        anchors[1] = -1;
+        anchors[2] = -1;
         int totalSubsets = NUM_SUBSETS[mode];
         if (totalSubsets > 1) {
             anchors[1] = totalSubsets == 3
@@ -441,18 +489,6 @@ final class Bc7LdrBlockPacker {
     private static int alphaIndexBits(Block block) {
         return block.mode == 4 && block.indexSelector != 0 ? COLOR_INDEX_BITS[block.mode]
                 : ALPHA_INDEX_BITS[block.mode];
-    }
-
-    private static void setBits(byte[] output, int offset, int value, int count, int[] bitOffset) {
-        // Every field in the BC7 writer occupies at most eight bits.
-        int shift = bitOffset[0] & 7;
-        int byteIndex = offset + (bitOffset[0] >>> 3);
-        int payload = (value & ((1 << count) - 1)) << shift;
-        output[byteIndex] |= (byte) payload;
-        if (shift + count > 8) {
-            output[byteIndex + 1] |= (byte) (payload >>> 8);
-        }
-        bitOffset[0] += count;
     }
 
     static final class Block {

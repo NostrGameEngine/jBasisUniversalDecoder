@@ -44,6 +44,10 @@ final class XuastcAstcConstants {
             {5, 1, 0}, {7, 0, 0}, {5, 0, 1}, {6, 1, 0},
             {8, 0, 0}
     };
+    // Private read-only lookup data must precede the rank-table builders below:
+    // those builders call the mixed dequantizers during class initialization.
+    private static final int[] MIXED_WEIGHT_C = {50, 28, 23, 13, 11};
+    private static final int[] MIXED_ENDPOINT_C = {204, 113, 93, 54, 44, 26, 22, 13, 11, 6, 5};
     private static final int[][] TOTAL_UNIQUE_PATTERNS = {
             {437, 329}, {559, 405}, {659, 486}, {720, 534},
             {521, 333}, {584, 377}, {640, 410}, {672, 436},
@@ -520,8 +524,7 @@ final class XuastcAstcConstants {
         } else if (rangeIndex == 6) {
             bb = (c << 6) | (b << 5) | (c << 1) | b;
         }
-        int[] cTable = {50, 28, 23, 13, 11};
-        int u = d * cTable[rangeIndex - 2] + bb;
+        int u = d * MIXED_WEIGHT_C[rangeIndex - 2] + bb;
         u ^= aa;
         return (aa & 0x20) | (u >> 2);
     }
@@ -571,8 +574,7 @@ final class XuastcAstcConstants {
             default:
                 break;
         }
-        int[] cVals = {204, 113, 93, 54, 44, 26, 22, 13, 11, 6, 5};
-        int u = tval * cVals[rangeIndex] + bb;
+        int u = tval * MIXED_ENDPOINT_C[rangeIndex] + bb;
         u ^= aa;
         return (aa & 0x80) | (u >> 2);
     }

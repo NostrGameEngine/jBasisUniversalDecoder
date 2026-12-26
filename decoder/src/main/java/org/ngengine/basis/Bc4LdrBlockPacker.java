@@ -60,7 +60,7 @@ final class Bc4LdrBlockPacker {
         }
     }
 
-    private static void packBc4Block(byte[] output, int offset, int[] pixels) {
+    static void packBc4Block(byte[] output, int offset, int[] pixels) {
         int min = 255;
         int max = 0;
         for (int pixel : pixels) {
@@ -78,25 +78,13 @@ final class Bc4LdrBlockPacker {
         }
 
         int delta = max - min;
-        int[] thresholds = {
-            delta * 13,
-            delta * 11,
-            delta * 9,
-            delta * 7,
-            delta * 5,
-            delta * 3,
-            delta
-        };
         int bias = 4 - min * 14;
         long selectors = 0L;
         for (int i = 0; i < pixels.length; i++) {
             int value = pixels[i] * 14 + bias;
-            int thresholdCount = 0;
-            for (int threshold : thresholds) {
-                if (value >= threshold) {
-                    thresholdCount++;
-                }
-            }
+            // The seven thresholds are the odd multiples of delta. The +4
+            // rounding bias can take the maximum past 15 * delta for small spans.
+            int thresholdCount = Math.min(7, (value + delta) / (2 * delta));
             selectors |= (long) SELECTOR_TRANSLATION[thresholdCount] << (i * 3);
         }
         for (int i = 0; i < 6; i++) {

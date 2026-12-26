@@ -319,6 +319,14 @@ final class UastcLdrAstcTranscoder {
     }
 
     static byte[] transcodeToBc1(byte[] blocks, int width, int height) {
+        return transcodeToBc1OrBc3(blocks, width, height, false);
+    }
+
+    static byte[] transcodeToBc3(byte[] blocks, int width, int height) {
+        return transcodeToBc1OrBc3(blocks, width, height, true);
+    }
+
+    private static byte[] transcodeToBc1OrBc3(byte[] blocks, int width, int height, boolean includeAlpha) {
         if (blocks == null) {
             throw new BasisDecodeException("UASTC block data must not be null");
         }
@@ -329,80 +337,166 @@ final class UastcLdrAstcTranscoder {
             throw new BasisDecodeException("UASTC LDR block data size mismatch");
         }
 
-        byte[] output = new byte[Math.multiplyExact(Math.multiplyExact(blocksX, blocksY), 8)];
-        for (int blockIndex = 0; blockIndex < blocksX * blocksY; blockIndex++) {
-            int blockOffset = blockIndex * BLOCK_BYTES;
-            int outputOffset = blockIndex * 8;
-            UnpackedBlock rawBlock = unpack(blocks, blockOffset, false);
-            if (rawBlock.mode == SOLID_MODE) {
-                Bc1LdrBlockPacker.packSolidBlock(
-                        output,
-                        outputOffset,
-                        rawBlock.solidRgba[0],
-                        rawBlock.solidRgba[1],
-                        rawBlock.solidRgba[2]);
-            } else if (rawBlock.bc1Hint0) {
-                packBc1Hint0(output, outputOffset, rawBlock);
-            } else {
-                UnpackedBlock pixelBlock = unpack(blocks, blockOffset);
-                byte[] rgbaBlock = decodeRgbaBlock(pixelBlock);
-                if (rawBlock.bc1Hint1) {
-                    Bc1LdrBlockPacker.packRgbaBlockWithSelectors(
-                            output,
-                            outputOffset,
-                            rgbaBlock,
-                            packedBc1HintSelectors(rawBlock));
-                } else {
-                    Bc1LdrBlockPacker.packRgbaBlock(output, outputOffset, rgbaBlock);
+        int stride = includeAlpha ? 16 : 8;
+        byte[] output = new byte[includeAlpha ? expectedBytes : expectedBytes / 2];
+        UnpackedBlock block = new UnpackedBlock();
+        BcPixels pixels = new BcPixels();
+        int dst = 0;
+        for (int offset = 0; offset < expectedBytes; offset += BLOCK_BYTES, dst += stride) {
+            if (offset > 0 && java.util.Arrays.equals(blocks, offset - BLOCK_BYTES, offset,
+                    blocks, offset, offset + BLOCK_BYTES)) {
+                System.arraycopy(output, dst - stride, output, dst, stride);
+                continue;
+            }
+            unpack(blocks, offset, false, Hints.BC1, block);
+            int colorOffset = includeAlpha ? dst + 8 : dst;
+            if (block.mode == SOLID_MODE) {
+                if (includeAlpha) {
+                    writeConstantAlpha(output, dst, block.solidRgba[3]);
                 }
+                Bc1LdrBlockPacker.packSolidBlock(
+                        output, colorOffset, block.solidRgba[0], block.solidRgba[1], block.solidRgba[2]);
+                continue;
+            }
+
+            pixels.decode(block, output, dst, includeAlpha);
+            if (block.bc1Hint0) {
+                packBc1Hint0(output, colorOffset, block, pixels.endpoints);
+            } else {
+                int selectors = block.bc1Hint1 ? packedBc1HintSelectors(block) : 0;
+                Bc1LdrBlockPacker.packRgbaBlock(
+                        output, colorOffset, pixels.rgba, selectors, block.bc1Hint1, pixels.color);
             }
         }
         return output;
     }
 
-    static byte[] transcodeToBc3(byte[] blocks, int width, int height) {
-        if (blocks == null) {
-            throw new BasisDecodeException("UASTC block data must not be null");
-        }
-        int blocksX = divideRoundUp(width, 4);
-        int blocksY = divideRoundUp(height, 4);
-        int expectedBytes = Math.multiplyExact(Math.multiplyExact(blocksX, blocksY), BLOCK_BYTES);
-        if (blocks.length != expectedBytes) {
-            throw new BasisDecodeException("UASTC LDR block data size mismatch");
+    private static void writeConstantAlpha(byte[] output, int offset, int alpha) {
+        output[offset] = output[offset + 1] = (byte) alpha;
+        java.util.Arrays.fill(output, offset + 2, offset + 8, (byte) 0);
+    }
+
+    // One workspace per image. The BC1 hint path needs the original endpoints
+    // and weights. Decode the direct RGB, RGBA and luminance/alpha modes without
+    // mutating either, so the two halves of a BC3 block share the same unpack.
+    private static final class BcPixels {
+        private static final int[][] ENDPOINTS = endpointsByMode();
+        private static final int[][] WEIGHTS = weights();
+        final int[] endpoints = new int[3 * 8];
+        final byte[] rgba = new byte[16 * 4];
+        final int[] alphas = new int[16];
+        final Bc1LdrBlockPacker.Scratch color = new Bc1LdrBlockPacker.Scratch();
+
+        private static int[][] weights() {
+            int[][] tables = new int[TOTAL_MODES][];
+            for (int mode = 0; mode < TOTAL_MODES; mode++) {
+                if (mode == SOLID_MODE) {
+                    continue;
+                }
+                int[] table = new int[1 << MODE_WEIGHT_BITS[mode]];
+                for (int i = 0; i < table.length; i++) {
+                    table[i] = dequantWeight(i, MODE_WEIGHT_RANGES[mode]);
+                }
+                // ASTC blue contraction fixes exchange endpoints and invert
+                // the indices. Those operations cancel in direct interpolation.
+                for (int i = 0; i < table.length; i++) {
+                    if (table[i] + table[table.length - 1 - i] != 64) {
+                        throw new IllegalStateException("Asymmetric UASTC weight table");
+                    }
+                }
+                tables[mode] = table;
+            }
+            return tables;
         }
 
-        byte[] output = new byte[Math.multiplyExact(Math.multiplyExact(blocksX, blocksY), 16)];
-        for (int blockIndex = 0; blockIndex < blocksX * blocksY; blockIndex++) {
-            int blockOffset = blockIndex * BLOCK_BYTES;
-            int outputOffset = blockIndex * 16;
-            UnpackedBlock rawBlock = unpack(blocks, blockOffset, false);
-            if (rawBlock.mode == SOLID_MODE) {
-                Bc3LdrBlockPacker.packSolidBlock(
-                        output,
-                        outputOffset,
-                        rawBlock.solidRgba[0],
-                        rawBlock.solidRgba[1],
-                        rawBlock.solidRgba[2],
-                        rawBlock.solidRgba[3]);
-                continue;
+        private static int[][] endpointsByMode() {
+            int[][] tables = new int[TOTAL_MODES][];
+            for (int mode = 0; mode < TOTAL_MODES; mode++) {
+                if (mode == SOLID_MODE) {
+                    continue;
+                }
+                int range = MODE_ENDPOINT_RANGES[mode];
+                int[] table = new int[XuastcAstcConstants.getIseLevels(range)];
+                for (int i = 0; i < table.length; i++) {
+                    table[i] = dequantEndpoint(i, range);
+                }
+                tables[mode] = table;
             }
+            return tables;
+        }
 
-            UnpackedBlock pixelBlock = unpack(blocks, blockOffset);
-            byte[] rgbaBlock = decodeRgbaBlock(pixelBlock);
-            Bc4LdrBlockPacker.packRgbaBlockChannel(output, outputOffset, rgbaBlock, 3);
-            if (rawBlock.bc1Hint0) {
-                packBc1Hint0(output, outputOffset + 8, rawBlock);
-            } else if (rawBlock.bc1Hint1) {
-                Bc1LdrBlockPacker.packRgbaBlockWithSelectors(
-                        output,
-                        outputOffset + 8,
-                        rgbaBlock,
-                        packedBc1HintSelectors(rawBlock));
-            } else {
-                Bc1LdrBlockPacker.packRgbaBlock(output, outputOffset + 8, rgbaBlock);
+        // unpack() produces bit fields plus trits/quints in the range [0, levels).
+        // Every endpoint is checked, even if a color hint avoids RGB interpolation.
+        // Return a constant alpha only when it holds across all subsets.
+        private int decodeEndpoints(UnpackedBlock block) {
+            int mode = block.mode;
+            int[] table = ENDPOINTS[mode];
+            int components = MODE_COMPS[mode];
+            int alpha = 0;
+            int src = 0;
+            for (int subset = 0; subset < MODE_SUBSETS[mode]; subset++) {
+                int dst = subset * 8;
+                if (components == 2) {
+                    int low = table[block.endpoints[src++]];
+                    int high = table[block.endpoints[src++]];
+                    endpoints[dst] = endpoints[dst + 2] = endpoints[dst + 4] = low;
+                    endpoints[dst + 1] = endpoints[dst + 3] = endpoints[dst + 5] = high;
+                } else {
+                    for (int i = 0; i < 6; i++) {
+                        endpoints[dst + i] = table[block.endpoints[src++]];
+                    }
+                }
+                int lowAlpha = components == 3 ? 255 : table[block.endpoints[src++]];
+                int highAlpha = components == 3 ? 255 : table[block.endpoints[src++]];
+                endpoints[dst + 6] = lowAlpha;
+                endpoints[dst + 7] = highAlpha;
+                if (subset == 0) {
+                    alpha = lowAlpha;
+                }
+                if (lowAlpha != alpha || highAlpha != alpha) {
+                    alpha = -1;
+                }
+            }
+            return alpha;
+        }
+
+        void decode(UnpackedBlock block, byte[] output, int offset, boolean includeAlpha) {
+            int alpha = decodeEndpoints(block);
+            if (!includeAlpha) {
+                alpha = 255;
+            } else if (alpha >= 0) {
+                writeConstantAlpha(output, offset, alpha);
+            }
+            if (block.bc1Hint0 && alpha >= 0) {
+                return;
+            }
+            int[] map = MODE_SUBSETS[block.mode] == 1 ? null :
+                    PartitionAnchors.lookup(block.mode, block.commonPattern).map;
+            int[] table = WEIGHTS[block.mode];
+            int component = block.colorComponentSelector;
+            int planes = MODE_PLANES[block.mode];
+            for (int i = 0; i < 16; i++) {
+                int p = map == null ? 0 : map[i] * 8;
+                int w = table[block.weights[i * planes]];
+                int w2 = planes == 2 ? table[block.weights[i * planes + 1]] : w;
+                int dst = 4 * i;
+                if (!block.bc1Hint0) {
+                    rgba[dst] = (byte) interpolateColor(
+                            endpoints[p], endpoints[p + 1], component == 0 ? w2 : w);
+                    rgba[dst + 1] = (byte) interpolateColor(
+                            endpoints[p + 2], endpoints[p + 3], component == 1 ? w2 : w);
+                    rgba[dst + 2] = (byte) interpolateColor(
+                            endpoints[p + 4], endpoints[p + 5], component == 2 ? w2 : w);
+                }
+                if (alpha < 0) {
+                    alphas[i] = interpolateColor(
+                            endpoints[p + 6], endpoints[p + 7], component == 3 ? w2 : w);
+                }
+            }
+            if (alpha < 0) {
+                Bc4LdrBlockPacker.packBc4Block(output, offset, alphas);
             }
         }
-        return output;
     }
 
     static byte[] transcodeToBc7(byte[] blocks, int width, int height) {
@@ -416,15 +510,55 @@ final class UastcLdrAstcTranscoder {
             throw new BasisDecodeException("UASTC LDR block data size mismatch");
         }
 
-        byte[] output = new byte[Math.multiplyExact(Math.multiplyExact(blocksX, blocksY), 16)];
-        for (int blockIndex = 0; blockIndex < blocksX * blocksY; blockIndex++) {
-            UnpackedBlock block = unpack(blocks, blockIndex * BLOCK_BYTES, false);
-            Bc7LdrBlockPacker.writeBlock(output, blockIndex * 16, packBc7Block(block));
+        byte[] output = new byte[expectedBytes];
+        Bc7Scratch work = new Bc7Scratch();
+        for (int offset = 0; offset < expectedBytes; offset += BLOCK_BYTES) {
+            // Flat and masked channels often contain long identical runs. Compare
+            // the entire compressed block and only copy an already valid result.
+            if (offset > 0 && java.util.Arrays.equals(blocks, offset - BLOCK_BYTES, offset,
+                    blocks, offset, offset + BLOCK_BYTES)) {
+                System.arraycopy(output, offset - BLOCK_BYTES, output, offset, BLOCK_BYTES);
+                continue;
+            }
+            UnpackedBlock block = unpack(blocks, offset, false, Hints.NONE, work.input);
+            Bc7LdrBlockPacker.writeBlock(output, offset, packBc7Block(block, work), work.writer);
         }
         return output;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Block(UnpackedBlock block) {
+    // Each image has its own scratch space. Never retain a texture or share a
+    // mutable block between concurrent decodes. Only active subsets, channels
+    // and selector planes are consumed by the writer.
+    private static final class Bc7Scratch {
+        final UnpackedBlock input = new UnpackedBlock();
+        final Bc7LdrBlockPacker.Block encoded = new Bc7LdrBlockPacker.Block(0);
+        final Bc7LdrBlockPacker.WriteScratch writer = new Bc7LdrBlockPacker.WriteScratch();
+        final float[] low = new float[4];
+        final float[] high = new float[4];
+        final PbitChoice choice = new PbitChoice();
+        final int[] minColor = new int[4];
+        final int[] maxColor = new int[4];
+        final int[] scaledLow = new int[4];
+        final int[] scaledHigh = new int[4];
+
+        Bc7LdrBlockPacker.Block output(int mode) {
+            encoded.mode = mode;
+            encoded.rotation = 0;
+            encoded.indexSelector = 0;
+            encoded.partition = 0;
+            encoded.partitionMap = null;
+            return encoded;
+        }
+    }
+
+    private static final int[] SELECTORS_5_TO_4 = {
+        0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 6, 7,
+        8, 9, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15
+    };
+    private static final int[] SELECTORS_2_TO_4 = {0, 5, 10, 15};
+    private static final int[] SELECTORS_3_TO_4 = {0, 2, 4, 6, 9, 11, 13, 15};
+
+    private static Bc7LdrBlockPacker.Block packBc7Block(UnpackedBlock block, Bc7Scratch work) {
         switch (block.mode) {
             case 0:
             case 5:
@@ -433,37 +567,37 @@ final class UastcLdrAstcTranscoder {
             case 14:
             case 15:
             case 18:
-                return packBc7Mode6(block);
+                return packBc7Mode6(block, work);
             case 1:
-                return packBc7Mode3SinglePartition(block);
+                return packBc7Mode3SinglePartition(block, work);
             case 2:
-                return packBc7Mode1(block);
+                return packBc7Mode1(block, work);
             case 3:
-                return packBc7Mode2ThreeSubsets(block);
+                return packBc7Mode2ThreeSubsets(block, work);
             case 4:
-                return packBc7Mode3(block);
+                return packBc7Mode3(block, work);
             case 6:
             case 11:
             case 13:
             case 17:
-                return packBc7Mode5(block);
+                return packBc7Mode5(block, work);
             case 7:
-                return packBc7Mode2Bc7ThreeAstcTwo(block);
+                return packBc7Mode2Bc7ThreeAstcTwo(block, work);
             case SOLID_MODE:
-                return packBc7Solid(block);
+                return packBc7Solid(block, work);
             case 9:
             case 16:
-                return packBc7Mode7(block);
+                return packBc7Mode7(block, work);
             default:
                 throw new BasisDecodeException("Unsupported UASTC mode for BC7 transcode");
         }
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode6(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(6);
+    private static Bc7LdrBlockPacker.Block packBc7Mode6(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(6);
         int totalComps = MODE_COMPS[block.mode];
-        float[] low = new float[4];
-        float[] high = new float[4];
+        float[] low = work.low;
+        float[] high = work.high;
         if (totalComps == 2) {
             low[0] = endpointFloat(block, 0);
             high[0] = endpointFloat(block, 1);
@@ -484,7 +618,7 @@ final class UastcLdrAstcTranscoder {
             high[3] = totalComps == 4 ? endpointFloat(block, 7) : 1.0f;
         }
 
-        PbitChoice pbits = determineUniquePbits(totalComps == 2 ? 4 : totalComps, 7, low, high);
+        PbitChoice pbits = determineUniquePbits(totalComps == 2 ? 4 : totalComps, 7, low, high, work);
         copyColor(result.low[0], pbits.low);
         copyColor(result.high[0], pbits.high);
         if (totalComps == 3) {
@@ -495,37 +629,29 @@ final class UastcLdrAstcTranscoder {
         result.pbits[0][1] = pbits.highPbit;
 
         if (block.mode == 18) {
-            int[] table = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 6, 7,
-                8, 9, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15};
-            mapSelectors(result.selectors, block.weights, table, 1);
+            mapSelectors(result.selectors, block.weights, SELECTORS_5_TO_4, 1);
         } else if (block.mode == 14) {
-            int[] table = {0, 5, 10, 15};
-            mapSelectors(result.selectors, block.weights, table, 1);
+            mapSelectors(result.selectors, block.weights, SELECTORS_2_TO_4, 1);
         } else if (block.mode == 5 || block.mode == 12) {
-            int[] table = {0, 2, 4, 6, 9, 11, 13, 15};
-            mapSelectors(result.selectors, block.weights, table, 1);
+            mapSelectors(result.selectors, block.weights, SELECTORS_3_TO_4, 1);
         } else {
             System.arraycopy(block.weights, 0, result.selectors, 0, result.selectors.length);
         }
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode3SinglePartition(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(3);
-        result.partitionMap = BC7_PARTITION_2_ZERO.clone();
-        float[] low = {
-            block.endpoints[0] / 255.0f,
-            block.endpoints[2] / 255.0f,
-            block.endpoints[4] / 255.0f,
-            1.0f
-        };
-        float[] high = {
-            block.endpoints[1] / 255.0f,
-            block.endpoints[3] / 255.0f,
-            block.endpoints[5] / 255.0f,
-            1.0f
-        };
-        PbitChoice pbits = determineUniquePbits(3, 7, low, high);
+    private static Bc7LdrBlockPacker.Block packBc7Mode3SinglePartition(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(3);
+        result.partitionMap = BC7_PARTITION_2_ZERO;
+        float[] low = work.low;
+        float[] high = work.high;
+        for (int comp = 0; comp < 3; comp++) {
+            low[comp] = block.endpoints[2 * comp] / 255.0f;
+            high[comp] = block.endpoints[2 * comp + 1] / 255.0f;
+        }
+        low[3] = 1.0f;
+        high[3] = 1.0f;
+        PbitChoice pbits = determineUniquePbits(3, 7, low, high, work);
         for (int subset = 0; subset < 2; subset++) {
             for (int comp = 0; comp < 3; comp++) {
                 result.low[subset][comp] = pbits.low[comp];
@@ -538,12 +664,12 @@ final class UastcLdrAstcTranscoder {
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode1(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(1);
+    private static Bc7LdrBlockPacker.Block packBc7Mode1(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(1);
         setupCommonPartition2(result, block);
         for (int subset = 0; subset < 2; subset++) {
-            float[] low = new float[4];
-            float[] high = new float[4];
+            float[] low = work.low;
+            float[] high = work.high;
             low[3] = 1.0f;
             high[3] = 1.0f;
             for (int comp = 0; comp < 3; comp++) {
@@ -552,7 +678,7 @@ final class UastcLdrAstcTranscoder {
                 low[comp] = ((lo << 4) | lo) / 255.0f;
                 high[comp] = ((hi << 4) | hi) / 255.0f;
             }
-            PbitChoice pbits = determineSharedPbits(3, 6, low, high);
+            PbitChoice pbits = determineSharedPbits(3, 6, low, high, work);
             int bc7Subset = COMMON_PARTITION_2_INVERT[block.commonPattern] ? 1 - subset : subset;
             for (int comp = 0; comp < 3; comp++) {
                 result.low[bc7Subset][comp] = pbits.low[comp];
@@ -564,10 +690,10 @@ final class UastcLdrAstcTranscoder {
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode2ThreeSubsets(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(2);
+    private static Bc7LdrBlockPacker.Block packBc7Mode2ThreeSubsets(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(2);
         result.partition = COMMON_PARTITION_3_BC7[block.commonPattern];
-        result.partitionMap = bc7PartitionMapFromAstc3(block);
+        result.partitionMap = Bc7Partitions.THREE[block.commonPattern];
         int perm = COMMON_PARTITION_3_PERM[block.commonPattern];
         for (int subset = 0; subset < 3; subset++) {
             int bc7Subset = ASTC_TO_BC7_PARTITION_PERM[perm][subset];
@@ -586,19 +712,19 @@ final class UastcLdrAstcTranscoder {
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode3(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(3);
+    private static Bc7LdrBlockPacker.Block packBc7Mode3(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(3);
         setupCommonPartition2(result, block);
         for (int subset = 0; subset < 2; subset++) {
-            float[] low = new float[4];
-            float[] high = new float[4];
+            float[] low = work.low;
+            float[] high = work.high;
             low[3] = 1.0f;
             high[3] = 1.0f;
             for (int comp = 0; comp < 3; comp++) {
                 low[comp] = endpointFloat(block, comp * 2 + subset * 6);
                 high[comp] = endpointFloat(block, comp * 2 + subset * 6 + 1);
             }
-            PbitChoice pbits = determineUniquePbits(3, 7, low, high);
+            PbitChoice pbits = determineUniquePbits(3, 7, low, high, work);
             int bc7Subset = COMMON_PARTITION_2_INVERT[block.commonPattern] ? 1 - subset : subset;
             for (int comp = 0; comp < 3; comp++) {
                 result.low[bc7Subset][comp] = pbits.low[comp];
@@ -613,8 +739,8 @@ final class UastcLdrAstcTranscoder {
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode5(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(5);
+    private static Bc7LdrBlockPacker.Block packBc7Mode5(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(5);
         result.rotation = (block.colorComponentSelector + 1) & 3;
         int totalComps = MODE_COMPS[block.mode];
         if (totalComps == 2) {
@@ -665,10 +791,10 @@ final class UastcLdrAstcTranscoder {
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode2Bc7ThreeAstcTwo(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(2);
+    private static Bc7LdrBlockPacker.Block packBc7Mode2Bc7ThreeAstcTwo(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(2);
         result.partition = BC7_3_ASTC_2_BC7[block.commonPattern];
-        result.partitionMap = selectedBc7Partition3(result.partition);
+        result.partitionMap = Bc7Partitions.SPECIAL[block.commonPattern];
         int commonK = BC7_3_ASTC_2_K[block.commonPattern];
         for (int bc7Part = 0; bc7Part < 3; bc7Part++) {
             int astcPart = bc7ConvertPartitionIndex3To2(bc7Part, commonK);
@@ -687,7 +813,7 @@ final class UastcLdrAstcTranscoder {
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Solid(UnpackedBlock block) {
+    private static Bc7LdrBlockPacker.Block packBc7Solid(UnpackedBlock block, Bc7Scratch work) {
         Bc7LdrBlockPacker.Block result;
         int[] color = block.solidRgba;
         int err0 = 0;
@@ -699,7 +825,9 @@ final class UastcLdrAstcTranscoder {
                     Bc7LdrBlockPacker.mode6OptimalEndpointPacked(color[comp], 1));
         }
         if (err0 > 0 && err1 > 0) {
-            result = new Bc7LdrBlockPacker.Block(5);
+            result = work.output(5);
+            // A preceding dual-plane block can have nonzero alpha selectors.
+            java.util.Arrays.fill(result.alphaSelectors, 0);
             for (int comp = 0; comp < 3; comp++) {
                 int endpoint = Bc7LdrBlockPacker.mode5OptimalEndpointPacked(color[comp]);
                 result.low[0][comp] = Bc7LdrBlockPacker.endpointLow(endpoint);
@@ -711,7 +839,7 @@ final class UastcLdrAstcTranscoder {
                 result.selectors[i] = 1;
             }
         } else {
-            result = new Bc7LdrBlockPacker.Block(6);
+            result = work.output(6);
             int pbit = err1 < err0 ? 1 : 0;
             for (int comp = 0; comp < 4; comp++) {
                 int endpoint = Bc7LdrBlockPacker.mode6OptimalEndpointPacked(color[comp], pbit);
@@ -727,13 +855,13 @@ final class UastcLdrAstcTranscoder {
         return result;
     }
 
-    private static Bc7LdrBlockPacker.Block packBc7Mode7(UnpackedBlock block) {
-        Bc7LdrBlockPacker.Block result = new Bc7LdrBlockPacker.Block(7);
+    private static Bc7LdrBlockPacker.Block packBc7Mode7(UnpackedBlock block, Bc7Scratch work) {
+        Bc7LdrBlockPacker.Block result = work.output(7);
         setupCommonPartition2(result, block);
         int totalComps = MODE_COMPS[block.mode];
         for (int subset = 0; subset < 2; subset++) {
-            float[] low = new float[4];
-            float[] high = new float[4];
+            float[] low = work.low;
+            float[] high = work.high;
             if (totalComps == 2) {
                 low[0] = endpointFloat(block, subset * 4);
                 high[0] = endpointFloat(block, subset * 4 + 1);
@@ -749,7 +877,7 @@ final class UastcLdrAstcTranscoder {
                     high[comp] = endpointFloat(block, comp * 2 + subset * 8 + 1);
                 }
             }
-            PbitChoice pbits = determineUniquePbits(4, 5, low, high);
+            PbitChoice pbits = determineUniquePbits(4, 5, low, high, work);
             int bc7Subset = COMMON_PARTITION_2_INVERT[block.commonPattern] ? 1 - subset : subset;
             copyColor(result.low[bc7Subset], pbits.low);
             copyColor(result.high[bc7Subset], pbits.high);
@@ -762,132 +890,56 @@ final class UastcLdrAstcTranscoder {
 
     private static void setupCommonPartition2(Bc7LdrBlockPacker.Block result, UnpackedBlock block) {
         result.partition = COMMON_PARTITION_2_BC7[block.commonPattern];
-        result.partitionMap = selectedBc7Partition2(result.partition);
+        result.partitionMap = Bc7Partitions.TWO[block.commonPattern];
     }
 
-    private static int[] selectedBc7Partition2(int partition) {
-        if (partition >= 0 && partition < 64) {
-            return Bc7PartitionTables.partition2Map(partition);
+    // partitionSeed() validates the common pattern before unpacking weights.
+    // These small maps are immutable and can be shared across all images.
+    private static final class PartitionAnchors {
+        static final PartitionAnchors[] TWO = build(COMMON_PARTITION_2_ASTC, 2);
+        static final PartitionAnchors[] THREE = build(COMMON_PARTITION_3_ASTC, 3);
+        static final PartitionAnchors[] SPECIAL = build(BC7_3_ASTC_2_ASTC, 2);
+        final int[] map;
+        final int[] indices;
+
+        private PartitionAnchors(int seed, int subsets) {
+            map = partitionMap(seed, subsets);
+            indices = anchorIndices(map, subsets);
         }
-        switch (partition) {
-            case 0:
-                return new int[] {0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1};
-            case 1:
-                return new int[] {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
-            case 2:
-                return new int[] {0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1};
-            case 3:
-                return new int[] {0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1};
-            case 4:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1};
-            case 5:
-                return new int[] {0, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1};
-            case 6:
-                return new int[] {0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1};
-            case 7:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1};
-            case 8:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1};
-            case 9:
-                return new int[] {0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-            case 10:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1};
-            case 11:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1};
-            case 12:
-                return new int[] {0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-            case 13:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
-            case 14:
-                return new int[] {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-            case 15:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
-            case 17:
-                return new int[] {0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
-            case 18:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0};
-            case 19:
-                return new int[] {0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0};
-            case 20:
-                return new int[] {0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
-            case 21:
-                return new int[] {0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0};
-            case 22:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0};
-            case 23:
-                return new int[] {0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1};
-            case 24:
-                return new int[] {0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0};
-            case 25:
-                return new int[] {0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0};
-            case 26:
-                return new int[] {0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0};
-            case 29:
-                return new int[] {0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0};
-            case 32:
-                return new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
-            case 33:
-                return new int[] {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1};
-            case 52:
-                return new int[] {0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1};
-            default:
-                throw new BasisDecodeException("Unsupported UASTC BC7 partition");
+
+        private static PartitionAnchors[] build(int[] seeds, int subsets) {
+            PartitionAnchors[] result = new PartitionAnchors[seeds.length];
+            for (int i = 0; i < seeds.length; i++) {
+                result[i] = new PartitionAnchors(seeds[i], subsets);
+            }
+            return result;
+        }
+
+        static PartitionAnchors lookup(int mode, int pattern) {
+            return (mode == 3 ? THREE : mode == 7 ? SPECIAL : TWO)[pattern];
         }
     }
 
-    private static int[] bc7PartitionMapFromAstc3(UnpackedBlock block) {
-        int[] astcMap = partitionMap(block.partitionSeed, 3);
-        int[] result = new int[16];
-        int[] perm = ASTC_TO_BC7_PARTITION_PERM[COMMON_PARTITION_3_PERM[block.commonPattern]];
-        for (int i = 0; i < astcMap.length; i++) {
-            result[i] = perm[astcMap[i]];
-        }
-        return result;
-    }
+    private static final class Bc7Partitions {
+        static final int[][] TWO = new int[COMMON_PARTITION_2_BC7.length][];
+        static final int[][] THREE = new int[COMMON_PARTITION_3_ASTC.length][];
+        static final int[][] SPECIAL = new int[BC7_3_ASTC_2_BC7.length][];
 
-    private static int[] selectedBc7Partition3(int partition) {
-        if (partition >= 0 && partition < 64) {
-            return Bc7PartitionTables.partition3Map(partition);
-        }
-        switch (partition) {
-            case 0:
-                return new int[] {0, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 2};
-            case 1:
-                return new int[] {0, 0, 0, 1, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 2, 1};
-            case 2:
-                return new int[] {0, 0, 0, 0, 2, 0, 0, 1, 2, 2, 1, 1, 2, 2, 1, 1};
-            case 3:
-                return new int[] {0, 2, 2, 2, 0, 0, 2, 2, 0, 0, 1, 1, 0, 1, 1, 1};
-            case 8:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2};
-            case 10:
-                return new int[] {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2};
-            case 11:
-                return new int[] {0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2};
-            case 13:
-                return new int[] {0, 1, 2, 2, 0, 1, 2, 2, 0, 1, 2, 2, 0, 1, 2, 2};
-            case 14:
-                return new int[] {0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 2, 1, 2, 2, 2};
-            case 20:
-                return new int[] {0, 1, 1, 1, 0, 1, 1, 1, 0, 2, 2, 2, 0, 2, 2, 2};
-            case 21:
-                return new int[] {0, 0, 0, 1, 0, 0, 0, 1, 2, 2, 2, 1, 2, 2, 2, 1};
-            case 31:
-                return new int[] {0, 0, 0, 0, 2, 0, 0, 0, 2, 2, 1, 1, 2, 2, 2, 1};
-            case 32:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 2, 2, 2};
-            case 33:
-                return new int[] {0, 2, 2, 2, 0, 0, 2, 2, 0, 0, 1, 2, 0, 0, 1, 1};
-            case 34:
-                return new int[] {0, 0, 1, 1, 0, 0, 1, 2, 0, 0, 2, 2, 0, 2, 2, 2};
-            case 40:
-                return new int[] {0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 1, 1};
-            case 58:
-                return new int[] {0, 0, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2, 0, 0, 2, 2};
-            case 59:
-                return new int[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2};
-            default:
-                throw new BasisDecodeException("Unsupported UASTC BC7 partition");
+        static {
+            for (int i = 0; i < TWO.length; i++) {
+                TWO[i] = Bc7PartitionTables.partition2Map(COMMON_PARTITION_2_BC7[i]);
+            }
+            for (int i = 0; i < THREE.length; i++) {
+                int[] map = partitionMap(COMMON_PARTITION_3_ASTC[i], 3).clone();
+                int[] perm = ASTC_TO_BC7_PARTITION_PERM[COMMON_PARTITION_3_PERM[i]];
+                for (int j = 0; j < map.length; j++) {
+                    map[j] = perm[map[j]];
+                }
+                THREE[i] = map;
+            }
+            for (int i = 0; i < SPECIAL.length; i++) {
+                SPECIAL[i] = Bc7PartitionTables.partition3Map(BC7_3_ASTC_2_BC7[i]);
+            }
         }
     }
 
@@ -923,17 +975,18 @@ final class UastcLdrAstcTranscoder {
         System.arraycopy(src, 0, dst, 0, Math.min(dst.length, src.length));
     }
 
-    private static PbitChoice determineSharedPbits(int totalComps, int compBits, float[] low, float[] high) {
+    private static PbitChoice determineSharedPbits(int totalComps, int compBits, float[] low, float[] high,
+            Bc7Scratch work) {
         int totalBits = compBits + 1;
         int scaleInt = (1 << totalBits) - 1;
         float scale = scaleInt;
         float bestError = Float.MAX_VALUE;
-        PbitChoice best = new PbitChoice();
+        PbitChoice best = work.choice;
         for (int pbit = 0; pbit < 2; pbit++) {
-            int[] minColor = new int[4];
-            int[] maxColor = new int[4];
-            int[] scaledLow = new int[4];
-            int[] scaledHigh = new int[4];
+            int[] minColor = work.minColor;
+            int[] maxColor = work.maxColor;
+            int[] scaledLow = work.scaledLow;
+            int[] scaledHigh = work.scaledHigh;
             for (int comp = 0; comp < 4; comp++) {
                 minColor[comp] = quantizePbitEndpoint(low[comp], scale, pbit, scaleInt);
                 maxColor[comp] = quantizePbitEndpoint(high[comp], scale, pbit, scaleInt);
@@ -959,18 +1012,19 @@ final class UastcLdrAstcTranscoder {
         return best;
     }
 
-    private static PbitChoice determineUniquePbits(int totalComps, int compBits, float[] low, float[] high) {
+    private static PbitChoice determineUniquePbits(int totalComps, int compBits, float[] low, float[] high,
+            Bc7Scratch work) {
         int totalBits = compBits + 1;
         int scaleInt = (1 << totalBits) - 1;
         float scale = scaleInt;
         float bestLowError = Float.MAX_VALUE;
         float bestHighError = Float.MAX_VALUE;
-        PbitChoice best = new PbitChoice();
+        PbitChoice best = work.choice;
         for (int pbit = 0; pbit < 2; pbit++) {
-            int[] minColor = new int[4];
-            int[] maxColor = new int[4];
-            int[] scaledLow = new int[4];
-            int[] scaledHigh = new int[4];
+            int[] minColor = work.minColor;
+            int[] maxColor = work.maxColor;
+            int[] scaledLow = work.scaledLow;
+            int[] scaledHigh = work.scaledHigh;
             for (int comp = 0; comp < 4; comp++) {
                 minColor[comp] = quantizePbitEndpoint(low[comp], scale, pbit, scaleInt);
                 maxColor[comp] = quantizePbitEndpoint(high[comp], scale, pbit, scaleInt);
@@ -1020,26 +1074,9 @@ final class UastcLdrAstcTranscoder {
         int highPbit;
     }
 
-    private static void packBc1Hint0(byte[] output, int outputOffset, UnpackedBlock block) {
-        int endpointRange = MODE_ENDPOINT_RANGES[block.mode];
-        int totalComps = MODE_COMPS[block.mode];
-        int lowColor;
-        int highColor;
-        if (totalComps == 2) {
-            int low = dequantEndpoint(block.endpoints[0], endpointRange);
-            int high = dequantEndpoint(block.endpoints[1], endpointRange);
-            lowColor = Bc1LdrBlockPacker.packColor888(low, low, low);
-            highColor = Bc1LdrBlockPacker.packColor888(high, high, high);
-        } else {
-            lowColor = Bc1LdrBlockPacker.packColor888(
-                    dequantEndpoint(block.endpoints[0], endpointRange),
-                    dequantEndpoint(block.endpoints[2], endpointRange),
-                    dequantEndpoint(block.endpoints[4], endpointRange));
-            highColor = Bc1LdrBlockPacker.packColor888(
-                    dequantEndpoint(block.endpoints[1], endpointRange),
-                    dequantEndpoint(block.endpoints[3], endpointRange),
-                    dequantEndpoint(block.endpoints[5], endpointRange));
-        }
+    private static void packBc1Hint0(byte[] output, int outputOffset, UnpackedBlock block, int[] endpoints) {
+        int lowColor = Bc1LdrBlockPacker.packColor888(endpoints[0], endpoints[2], endpoints[4]);
+        int highColor = Bc1LdrBlockPacker.packColor888(endpoints[1], endpoints[3], endpoints[5]);
 
         if (lowColor == highColor) {
             int mask = 0;
@@ -1423,19 +1460,31 @@ final class UastcLdrAstcTranscoder {
     }
 
     private static UnpackedBlock unpack(byte[] data, int offset, boolean applyBlueContractionFix) {
+        return unpack(data, offset, applyBlueContractionFix, Hints.ALL, new UnpackedBlock());
+    }
+
+    private enum Hints { NONE, BC1, ALL }
+
+    private static UnpackedBlock unpack(byte[] data, int offset, boolean applyBlueContractionFix,
+            Hints hints, UnpackedBlock block) {
         int mode = HUFF_MODE[Byte.toUnsignedInt(data[offset]) & 127];
         if (mode >= TOTAL_MODES) {
             throw new BasisDecodeException("Invalid UASTC mode");
         }
-        int[] bitOffset = {HUFF_CODE[mode][1]};
-        UnpackedBlock block = new UnpackedBlock(mode);
+        int[] bitOffset = block.bitOffset;
+        bitOffset[0] = HUFF_CODE[mode][1];
+        block.mode = mode;
+        block.commonPattern = 0;
         if (mode == SOLID_MODE) {
-            block.solidRgba = new int[] {
-                readBits(data, offset, bitOffset, 8),
-                readBits(data, offset, bitOffset, 8),
-                readBits(data, offset, bitOffset, 8),
-                readBits(data, offset, bitOffset, 8)
-            };
+            if (block.solidRgba == null) {
+                block.solidRgba = new int[4];
+            }
+            for (int i = 0; i < 4; i++) {
+                block.solidRgba[i] = readBits(data, offset, bitOffset, 8);
+            }
+            if (hints != Hints.ALL) {
+                return block;
+            }
             block.etc1Flip = false;
             block.etc1Diff = readBits(data, offset, bitOffset, 1) != 0;
             block.etc1Intensity0 = readBits(data, offset, bitOffset, 3);
@@ -1449,7 +1498,16 @@ final class UastcLdrAstcTranscoder {
             return block;
         }
 
-        readHints(data, offset, bitOffset, block);
+        if (hints == Hints.ALL) {
+            readHints(data, offset, bitOffset, block);
+        } else {
+            // BC1/3 need only the leading color flags, BC7 needs no hints.
+            int end = bitOffset[0] + MODE_HINT_BITS[mode];
+            if (hints == Hints.BC1) {
+                readColorHints(data, offset, bitOffset, block);
+            }
+            bitOffset[0] = end;
+        }
         final int subsets = MODE_SUBSETS[mode];
         switch (mode) {
             case 2:
@@ -1500,7 +1558,7 @@ final class UastcLdrAstcTranscoder {
             multiplier = 5;
         }
 
-        int[] tqValues = new int[8];
+        int[] tqValues = block.tqValues;
         for (int i = 0; i < totalTq; i++) {
             int bits = endpointTrits != 0 ? 8 : 7;
             if (i == totalTq - 1) {
@@ -1559,7 +1617,7 @@ final class UastcLdrAstcTranscoder {
                     pos += weightBits;
                 }
             } else {
-                int[] anchors = anchorIndices(block.partitionSeed, subsets);
+                int[] anchors = PartitionAnchors.lookup(mode, block.commonPattern).indices;
                 for (int i = 0; i < 16; i++) {
                     boolean anchor = i == anchors[0] || i == anchors[1] || i == anchors[2];
                     block.weights[i] = (int) ((bits >>> pos) & (anchor ? anchorMask : weightMask));
@@ -1755,8 +1813,7 @@ final class UastcLdrAstcTranscoder {
         return 0;
     }
 
-    private static int[] anchorIndices(int seed, int subsets) {
-        int[] map = partitionMap(seed, subsets);
+    private static int[] anchorIndices(int[] map, int subsets) {
         int[] anchors = {0, 0, 0};
         boolean[] seen = new boolean[3];
         for (int i = 0; i < map.length; i++) {
@@ -1795,15 +1852,16 @@ final class UastcLdrAstcTranscoder {
         return selectors;
     }
 
+    private static void readColorHints(byte[] data, int offset, int[] bitOffset, UnpackedBlock block) {
+        int mode = block.mode;
+        block.bc1Hint0 = MODE_HAS_BC1_HINT0[mode] && readBits(data, offset, bitOffset, 1) != 0;
+        block.bc1Hint1 = MODE_HAS_BC1_HINT1[mode] && readBits(data, offset, bitOffset, 1) != 0;
+    }
+
     private static void readHints(byte[] data, int offset, int[] bitOffset, UnpackedBlock block) {
         int mode = block.mode;
         final int start = bitOffset[0];
-        if (MODE_HAS_BC1_HINT0[mode]) {
-            block.bc1Hint0 = readBits(data, offset, bitOffset, 1) != 0;
-        }
-        if (MODE_HAS_BC1_HINT1[mode]) {
-            block.bc1Hint1 = readBits(data, offset, bitOffset, 1) != 0;
-        }
+        readColorHints(data, offset, bitOffset, block);
         block.etc1Flip = readBits(data, offset, bitOffset, 1) != 0;
         block.etc1Diff = readBits(data, offset, bitOffset, 1) != 0;
         block.etc1Intensity0 = readBits(data, offset, bitOffset, 3);
@@ -1831,27 +1889,72 @@ final class UastcLdrAstcTranscoder {
         return table[index];
     }
 
+    private static int readBits(byte[] data, int offset, int[] bitOffset, int bits) {
+        if (bits > 0 && bits <= 8 && data != null) {
+            // Add the byte offset after shifting the relative bit position.
+            // Multiplying a large image offset by 8 would wrap at 512 MiB.
+            int start = bitOffset[0];
+            int pos = blockByteIndex(offset, start);
+            int shift = start & 7;
+            if (pos >= 0 && pos < data.length - 1) {
+                int pair = (data[pos] & 255) | ((data[pos + 1] & 255) << 8);
+                bitOffset[0] += bits;
+                return (pair >>> shift) & ((1 << bits) - 1);
+            }
+            if (pos >= 0 && pos == data.length - 1 && bits + shift <= 8) {
+                bitOffset[0] += bits;
+                return ((data[pos] & 255) >>> shift) & ((1 << bits) - 1);
+            }
+        }
+        // Keep the original cursor and failure semantics for short input,
+        // word-wrapping reads and fields in the last byte.
+        return readBitsSlow(data, offset, bitOffset, bits);
+    }
+
     static int blockByteIndex(int blockOffset, int relativeBit) {
         // Converting the block offset to bits would wrap at 512 MiB.
         return blockOffset + (relativeBit >>> 3);
     }
 
-    private static int readBits(byte[] data, int offset, int[] bitOffset, int bits) {
+    private static int readBitsSlow(byte[] data, int offset, int[] bitOffset, int bits) {
         int value = 0;
-        for (int i = 0; i < bits; i++) {
-            int bit = bitOffset[0]++;
-            int octet = Byte.toUnsignedInt(data[blockByteIndex(offset, bit)]);
-            value |= ((octet >>> (bit & 7)) & 1) << i;
+        int consumed = 0;
+        while (consumed < bits) {
+            // Preserve the cursor's pre-access increment, including a failing source read.
+            int relative = bitOffset[0]++;
+            int count = Math.min(bits - consumed,
+                    Math.min(8 - (relative & 7), 32 - (consumed & 31)));
+            int pos = blockByteIndex(offset, relative);
+            int chunk = (Byte.toUnsignedInt(data[pos]) >>> (relative & 7))
+                    & ((1 << count) - 1);
+            value |= chunk << consumed;
+            bitOffset[0] += count - 1;
+            consumed += count;
         }
         return value;
     }
 
     private static long readBits64(byte[] data, int offset, int bitOffset, int bits) {
+        if (bitOffset >= 64 && bitOffset < 128 && bits == 128 - bitOffset
+                && data != null && offset >= 0 && offset <= data.length - BLOCK_BYTES) {
+            // The common case is a contiguous plane at the end of a block.
+            long tail = 0;
+            for (int i = 0; i < 8; i++) {
+                tail |= (long) (data[offset + 8 + i] & 255) << (i * 8);
+            }
+            return tail >>> (bitOffset - 64);
+        }
         long value = 0L;
-        for (int i = 0; i < bits; i++) {
-            int bit = bitOffset + i;
-            int octet = Byte.toUnsignedInt(data[blockByteIndex(offset, bit)]);
-            value |= (long) ((octet >>> (bit & 7)) & 1) << i;
+        int consumed = 0;
+        while (consumed < bits) {
+            int relative = bitOffset + consumed;
+            int count = Math.min(bits - consumed,
+                    Math.min(8 - (relative & 7), 64 - (consumed & 63)));
+            int pos = blockByteIndex(offset, relative);
+            long chunk = (Byte.toUnsignedInt(data[pos]) >>> (relative & 7))
+                    & ((1 << count) - 1);
+            value |= chunk << consumed;
+            consumed += count;
         }
         return value;
     }
@@ -1861,7 +1964,7 @@ final class UastcLdrAstcTranscoder {
     }
 
     private static final class UnpackedBlock {
-        private final int mode;
+        private int mode;
         private final int[] endpoints = new int[18];
         private final int[] weights = new int[32];
         private int commonPattern;
@@ -1880,9 +1983,7 @@ final class UastcLdrAstcTranscoder {
         private boolean bc1Hint0;
         private boolean bc1Hint1;
         private int[] solidRgba;
-
-        private UnpackedBlock(int mode) {
-            this.mode = mode;
-        }
+        private final int[] bitOffset = new int[1];
+        private final int[] tqValues = new int[8];
     }
 }
