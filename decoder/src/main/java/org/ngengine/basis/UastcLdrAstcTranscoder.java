@@ -1859,7 +1859,7 @@ final class UastcLdrAstcTranscoder {
     }
 
     private static void readHints(byte[] data, int offset, int[] bitOffset, UnpackedBlock block) {
-        int mode = block.mode;
+        final int mode = block.mode;
         final int start = bitOffset[0];
         readColorHints(data, offset, bitOffset, block);
         block.etc1Flip = readBits(data, offset, bitOffset, 1) != 0;

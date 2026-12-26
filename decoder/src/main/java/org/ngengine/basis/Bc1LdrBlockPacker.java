@@ -162,8 +162,12 @@ final class Bc1LdrBlockPacker {
             avgG = (totalG + 8) >> 4;
             avgB = (totalB + 8) >> 4;
 
-            int sumRR = 0, sumRG = 0, sumRB = 0;
-            int sumGG = 0, sumGB = 0, sumBB = 0;
+            int sumRR = 0;
+            int sumRG = 0;
+            int sumRB = 0;
+            int sumGG = 0;
+            int sumGB = 0;
+            int sumBB = 0;
             for (int i = 0; i < 16; i++) {
                 int r = channel(rgbaBlock, i, 0) - avgR;
                 int g = channel(rgbaBlock, i, 1) - avgG;
