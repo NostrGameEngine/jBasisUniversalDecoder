@@ -14,6 +14,7 @@ public abstract class BasisTextureEncoderExtension {
         getResourceDirectories().convention(Arrays.asList("src/main/resources"));
         getExcludedResourcePaths().convention(java.util.Collections.emptyList());
         getExcludeOriginalsWhenEncoded().convention(false);
+        getHandleTiledTilesets().convention(true);
         getDimensionAlignment().convention(1);
         getBasisuArguments().convention(Arrays.asList("-basis", "-quiet"));
         getBasisuExecutable().convention("");
@@ -34,6 +35,14 @@ public abstract class BasisTextureEncoderExtension {
     public abstract ListProperty<String> getExcludedResourcePaths();
 
     public abstract Property<Boolean> getExcludeOriginalsWhenEncoded();
+
+    /**
+     * Split TSX and inline TMX atlases into mipmapped arrays instead of
+     * encoding the whole sheet as a single texture.
+     *
+     * @return whether to discover Tiled atlases (enabled by default)
+     */
+    public abstract Property<Boolean> getHandleTiledTilesets();
 
     /**
      * Aligns encoded image dimensions by resampling each axis upward to a

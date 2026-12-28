@@ -250,6 +250,86 @@ class BasisTextureEncoderPluginFunctionalTest {
         }
     }
 
+    @Test
+    void oneTaskEncodesOrdinaryImagesAndTiledArraysAndTracksOnlyTheDescriptors() throws IOException {
+        writeProject(false, false,
+                "    basisuArguments = ['-ktx2', '-uastc', '-mipmap', '-quiet']\n"
+                + "    dimensionAlignment = 4\n");
+        Path root = projectDir.resolve("src/main/resources");
+        Path image = root.resolve("sheet.png");
+        ImageIO.write(new BufferedImage(19, 19, BufferedImage.TYPE_INT_ARGB), "PNG", image.toFile());
+        byte[] source = Files.readAllBytes(image);
+        Path xml = root.resolve("sheet.tsx");
+        String tileset = "<tileset tilewidth='8' tileheight='8' margin='1' spacing='1' columns='2' tilecount='4'>"
+                + "<image source='sheet.png' width='19' height='19'/></tileset>";
+        Files.writeString(xml, tileset);
+        GradleRunner runner = GradleRunner.create().withProjectDir(projectDir.toFile()).withPluginClasspath()
+                .withArguments("processResources", "--stacktrace", "--offline");
+        assertEquals(TaskOutcome.SUCCESS, runner.build().task(":encodeBasisTextures").getOutcome());
+        Path generated = projectDir.resolve("build/resources/main");
+        assertTrue(Files.isRegularFile(generated.resolve("textures/diffuse.png.basis")));
+        Path sidecar = generated.resolve("sheet.png.basis");
+        ByteBuffer array = ByteBuffer.wrap(Files.readAllBytes(sidecar)).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(8, array.getInt(20));
+        assertEquals(8, array.getInt(24));
+        assertEquals(4, array.getInt(32));
+        assertTrue(array.getInt(40) > 1);
+        assertEquals(TaskOutcome.UP_TO_DATE, runner.build().task(":encodeBasisTextures").getOutcome());
+
+        Files.writeString(xml, tileset.replace("tilecount='4'", "tilecount='3'"));
+        assertEquals(TaskOutcome.SUCCESS, runner.build().task(":encodeBasisTextures").getOutcome());
+        assertEquals(3, ByteBuffer.wrap(Files.readAllBytes(sidecar)).order(ByteOrder.LITTLE_ENDIAN).getInt(32));
+
+        Files.delete(xml);
+        Files.writeString(root.resolve("inline.tmx"), "<map>" + tileset + "</map>");
+        assertEquals(TaskOutcome.SUCCESS, runner.build().task(":encodeBasisTextures").getOutcome());
+        assertEquals(4, ByteBuffer.wrap(Files.readAllBytes(sidecar)).order(ByteOrder.LITTLE_ENDIAN).getInt(32));
+
+        Files.writeString(projectDir.resolve("build.gradle"), "\nbasisTextures.handleTiledTilesets = false\n",
+                java.nio.file.StandardOpenOption.APPEND);
+        assertEquals(TaskOutcome.SUCCESS, runner.build().task(":encodeBasisTextures").getOutcome());
+        ByteBuffer ordinary = ByteBuffer.wrap(Files.readAllBytes(sidecar)).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(0, ordinary.getInt(32));
+        assertEquals(20, ordinary.getInt(20));
+        assertArrayEquals(source, Files.readAllBytes(image));
+    }
+
+    @Test
+    void exportAppliesOrderedLimitsToACopyAndPreservesBrowserImages() throws IOException {
+        writeProject(false, false, "    basisuArguments = ['-ktx2', '-uastc', '-mipmap', '-quiet']\n");
+        Path root = projectDir.resolve("src/main/resources");
+        for (String name : new String[] {"wall.png", "ui/shop/item.png", "ui/raw/logo.png", "icons/icon.png"}) {
+            Path image = root.resolve(name);
+            Files.createDirectories(image.getParent());
+            ImageIO.write(new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB), "PNG", image.toFile());
+        }
+        Files.writeString(projectDir.resolve("build.gradle"), ""
+                + "tasks.register('exportTextures') {\n"
+                + "    dependsOn 'processResources'\n"
+                + "    doLast {\n"
+                + "        def staged = file('build/staging')\n"
+                + "        project.sync { from file('build/resources/main'); into staged }\n"
+                + "        def omit = encodeBasisTextures.prepareExport(staged, 16, "
+                + "['ui/raw/**':0, 'ui/**':32, '**/*.png':16], true, ['icons/**'], false)\n"
+                + "        project.sync { from staged; into file('build/export'); exclude { omit.contains(it.path) } }\n"
+                + "    }\n"
+                + "}\n", java.nio.file.StandardOpenOption.APPEND);
+        GradleRunner.create().withProjectDir(projectDir.toFile()).withPluginClasspath()
+                .withArguments("exportTextures", "--offline", "--stacktrace").build();
+        Path exported = projectDir.resolve("build/export");
+        for (String name : new String[] {"wall.png", "ui/shop/item.png", "ui/raw/logo.png"}) {
+            assertTrue(Files.isRegularFile(root.resolve(name)));
+            assertTrue(Files.isRegularFile(projectDir.resolve("build/resources/main").resolve(name)));
+            assertFalse(Files.exists(exported.resolve(name)));
+            byte[] normal = Files.readAllBytes(projectDir.resolve("build/resources/main").resolve(name + ".basis"));
+            assertEquals(64, ByteBuffer.wrap(normal).order(ByteOrder.LITTLE_ENDIAN).getInt(20));
+            byte[] copy = Files.readAllBytes(exported.resolve(name + ".basis"));
+            assertEquals(name.startsWith("ui/raw/") ? 64 : name.startsWith("ui/") ? 32 : 16,
+                    ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN).getInt(20));
+        }
+        assertTrue(Files.isRegularFile(exported.resolve("icons/icon.png")));
+    }
+
     private void writeProject(boolean excludeOriginals, boolean useFakeBasisu) throws IOException {
         writeProject(excludeOriginals, useFakeBasisu, "");
     }

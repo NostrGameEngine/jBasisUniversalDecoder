@@ -130,6 +130,16 @@ plugins {
 }
 ```
 
+The same `encodeBasisTextures` task recognizes atlas images referenced by TSX
+files and inline TMX tilesets. It creates a mipmapped 2D array (one layer per
+tile, respecting margin and spacing) instead of encoding the entire sheet.
+Set `basisTextures.handleTiledTilesets = false` for ordinary image encoding only.
+
+For platform variants, call `encodeBasisTextures.prepareExport` on a separate
+staging copy of the encoded resources. Its ordered path rules apply per image or
+per atlas layer. It returns paths to omit when copying into the distribution;
+the source images and the ordinary encoder output stay intact.
+
 ## License
 
 The project's own contributions are licensed under the [MIT License](LICENSE.md).

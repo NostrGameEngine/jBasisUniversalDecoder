@@ -24,6 +24,7 @@ public class BasisTextureEncoderPlugin implements Plugin<Project> {
                     task.getImageExtensions().set(extension.getImageExtensions());
                     task.getResourceDirectories().set(extension.getResourceDirectories());
                     task.getExcludedResourcePaths().set(extension.getExcludedResourcePaths());
+                    task.getHandleTiledTilesets().set(extension.getHandleTiledTilesets());
                     task.getDimensionAlignment().set(extension.getDimensionAlignment());
                     task.getBasisuArguments().set(extension.getBasisuArguments());
                     task.getBasisuExecutable().set(extension.getBasisuExecutable());

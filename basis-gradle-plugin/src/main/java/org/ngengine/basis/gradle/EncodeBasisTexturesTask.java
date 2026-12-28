@@ -1,5 +1,7 @@
 package org.ngengine.basis.gradle;
 
+import java.awt.image.BufferedImage;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -9,6 +11,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
@@ -46,6 +49,9 @@ public abstract class EncodeBasisTexturesTask extends DefaultTask {
     public abstract ListProperty<String> getExcludedResourcePaths();
 
     @Input
+    public abstract Property<Boolean> getHandleTiledTilesets();
+
+    @Input
     public abstract ListProperty<String> getBasisuArguments();
 
     @Input
@@ -62,6 +68,7 @@ public abstract class EncodeBasisTexturesTask extends DefaultTask {
     public abstract Property<Long> getEncoderLogBytes();
 
     public EncodeBasisTexturesTask() {
+        getHandleTiledTilesets().convention(true);
         getEncoderTimeoutSeconds().convention(300);
         getEncoderLogBytes().convention(1048576L);
     }
@@ -85,11 +92,13 @@ public abstract class EncodeBasisTexturesTask extends DefaultTask {
         Set<String> extensions = normalizedExtensions();
         Set<String> excludedPaths = normalizedExcludedPaths();
         List<Path> classpathRoots = classpathResourceRoots();
+        boolean tiled = getHandleTiledTilesets().get();
         List<FileTree> trees = new ArrayList<>();
         for (String directory : getResourceDirectories().get()) {
             Path resourceRoot = normalizedProjectPath(directory);
             trees.add(getProject().fileTree(resourceRoot.toFile()).matching(pattern ->
                     pattern.include(element -> element.isDirectory()
+                            || (tiled && TiledAtlasScanner.isTiledDescriptor(element.getFile().toPath()))
                             || (extensions.contains(extension(element.getFile().toPath()))
                             && !excludedPaths.contains(resourcePath(relativeResourcePath(
                                     element.getFile().toPath(), resourceRoot, classpathRoots)))))));
@@ -108,6 +117,27 @@ public abstract class EncodeBasisTexturesTask extends DefaultTask {
         Set<String> extensions = normalizedExtensions();
         Set<String> excludedPaths = normalizedExcludedPaths();
         List<Path> classpathRoots = classpathResourceRoots();
+        if (getHandleTiledTilesets().get()) {
+            List<Path> roots = new ArrayList<>();
+            for (String directory : getResourceDirectories().get()) {
+                roots.add(normalizedProjectPath(directory));
+            }
+            for (TiledAtlas atlas : TiledAtlasScanner.scan(roots)) {
+                if (!extensions.contains(extension(atlas.getImagePath()))) {
+                    continue;
+                }
+                String name = atlas.getResourcePath();
+                for (Path classpathRoot : classpathRoots) {
+                    if (atlas.getImagePath().startsWith(classpathRoot)) {
+                        name = resourcePath(classpathRoot.relativize(atlas.getImagePath()));
+                        break;
+                    }
+                }
+                if (excludedPaths.add(name)) {
+                    encodeAtlas(basisu, outputRoot.resolve(name + ".basis"), atlas, 0, 0);
+                }
+            }
+        }
         for (String directory : getResourceDirectories().get()) {
             Path resourceRoot = normalizedProjectPath(directory);
             if (!Files.isDirectory(resourceRoot)) {
@@ -142,26 +172,106 @@ public abstract class EncodeBasisTexturesTask extends DefaultTask {
             command.add(output.toString());
             command.add(source.toString());
 
-            Path log = Files.createTempFile(getTemporaryDir().toPath(), "basisu-", ".log");
-            try {
-                BoundedEncoderProcess.run(command, log, output,
-                        getEncoderTimeoutSeconds().get(), getEncoderLogBytes().get());
-                Files.deleteIfExists(log);
-            } catch (IOException exception) {
-                String diagnostics;
-                try {
-                    diagnostics = BoundedEncoderProcess.diagnostics(log);
-                } catch (IOException diagnosticFailure) {
-                    exception.addSuppressed(diagnosticFailure);
-                    diagnostics = "Unable to read encoder diagnostics at " + log;
-                }
-                throw new IOException(exception.getMessage() + "\n" + diagnostics, exception);
-            }
+            runEncoder(command, output);
         } catch (IOException e) {
             throw new GradleException("Unable to encode " + source, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new GradleException("Interrupted while encoding " + source, e);
+        }
+    }
+
+    void encodeAtlas(Path basisu, Path output, TiledAtlas atlas, int width, int height)
+            throws IOException, InterruptedException {
+        Path temporaryAtlasDirectory = getTemporaryDir().toPath()
+                .resolve(Integer.toUnsignedString(atlas.getResourcePath().hashCode()));
+        getProject().delete(temporaryAtlasDirectory);
+        Files.createDirectories(temporaryAtlasDirectory);
+
+        List<Path> layers = new ArrayList<>(atlas.getTileCount());
+        int[] pixels = new int[Math.multiplyExact(atlas.getTileWidth(), atlas.getTileHeight())];
+        for (int tileIndex = 0; tileIndex < atlas.getTileCount(); tileIndex++) {
+            int column = tileIndex % atlas.getColumns();
+            int row = tileIndex / atlas.getColumns();
+            int x = atlas.getMargin() + column * (atlas.getTileWidth() + atlas.getSpacing());
+            int y = atlas.getMargin() + row * (atlas.getTileHeight() + atlas.getSpacing());
+            atlas.getImage().getRGB(
+                    x, y, atlas.getTileWidth(), atlas.getTileHeight(), pixels, 0, atlas.getTileWidth());
+            BufferedImage layer = new BufferedImage(
+                    atlas.getTileWidth(), atlas.getTileHeight(), BufferedImage.TYPE_INT_ARGB);
+            layer.setRGB(
+                    0, 0, atlas.getTileWidth(), atlas.getTileHeight(), pixels, 0, atlas.getTileWidth());
+            Path layerPath = temporaryAtlasDirectory.resolve(String.format("layer-%06d.png", tileIndex));
+            if (!ImageIO.write(layer, "PNG", layerPath.toFile())) {
+                throw new IOException("PNG writer is unavailable");
+            }
+            layers.add(layerPath);
+        }
+
+        Files.createDirectories(output.getParent());
+        List<String> command = new ArrayList<>();
+        command.add(basisu.toString());
+        List<String> configured = getBasisuArguments().get();
+        for (int index = 0; index < configured.size(); index++) {
+            String argument = configured.get(index);
+            if ("-tex_type".equals(argument)) {
+                index++;
+                continue;
+            }
+            if (!"-tex_array".equals(argument)) {
+                command.add(argument);
+            }
+        }
+        if (!command.contains("-mipmap")) {
+            command.add("-mipmap");
+        }
+        if (width > 0) {
+            command.addAll(List.of("-resample", Integer.toString(width), Integer.toString(height)));
+        }
+        command.add("-tex_type");
+        command.add("2darray");
+        command.add("-output_file");
+        command.add(output.toString());
+        for (Path layer : layers) {
+            command.add(layer.toString());
+        }
+        runEncoder(command, output);
+    }
+
+    /**
+     * Adapts the encoded copies in a staging directory and returns the original
+     * paths a consumer may omit from its export. Never pass a source directory.
+     * Limits match source paths in iteration order, with zero meaning unlimited.
+     *
+     * @param staging isolated resource copy for this distribution
+     * @param maximum default maximum dimension per image or atlas layer
+     * @param limits resource patterns and their maximum dimensions
+     * @param omitOriginals whether the target resolves encoded siblings
+     * @param keepOriginals resource patterns requiring their raw image data
+     * @param tiledBasisOnly whether the target resolves encoded Tiled images
+     * @return original paths safe to exclude from the final copy
+     */
+    public Set<String> prepareExport(File staging, int maximum, Map<String, Integer> limits,
+            boolean omitOriginals, List<String> keepOriginals, boolean tiledBasisOnly)
+            throws IOException, InterruptedException {
+        return BasisExport.prepare(this, staging.toPath(), maximum, limits, omitOriginals, keepOriginals, tiledBasisOnly);
+    }
+
+    void runEncoder(List<String> command, Path output) throws IOException, InterruptedException {
+        Path log = Files.createTempFile(getTemporaryDir().toPath(), "basisu-", ".log");
+        try {
+            BoundedEncoderProcess.run(command, log, output,
+                    getEncoderTimeoutSeconds().get(), getEncoderLogBytes().get());
+            Files.deleteIfExists(log);
+        } catch (IOException exception) {
+            String diagnostics;
+            try {
+                diagnostics = BoundedEncoderProcess.diagnostics(log);
+            } catch (IOException diagnosticFailure) {
+                exception.addSuppressed(diagnosticFailure);
+                diagnostics = "Unable to read encoder diagnostics at " + log;
+            }
+            throw new IOException(exception.getMessage() + "\n" + diagnostics, exception);
         }
     }
 
