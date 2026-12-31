@@ -38,7 +38,7 @@ jobs:
     name: Publish Maven Central snapshot
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/master' &&
-      github.repository == 'NostrGameEngine/jBasisUniversalDecoder' && vars.NGE_PUBLISH_SNAPSHOTS == 'true'
+      github.repository == 'NostrGameEngine/jBasisUniversalDecoder'
     needs: check
     runs-on: ubuntu-latest
     env:
